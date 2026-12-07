@@ -21,8 +21,9 @@ from modules.private_chat_module import PrivateChatModule
 
 class FakeBot:
     def __init__(self, member_status=None, fail=False, bot_status=None,
-                 bot_id=4242, chat_info=None):
+                 bot_id=4242, chat_info=None, member_is_member=True):
         self.member_status = member_status
+        self.member_is_member = member_is_member
         self.bot_status = bot_status
         self.fail = fail
         self.id = bot_id
@@ -45,7 +46,10 @@ class FakeBot:
         # 查询机器人自身 → 返回其在频道中的身份；否则返回目标用户的成员状态。
         if user_id == self.id:
             return types.SimpleNamespace(status=self.bot_status)
-        return types.SimpleNamespace(status=self.member_status)
+        return types.SimpleNamespace(
+            status=self.member_status,
+            is_member=self.member_is_member,
+        )
 
     async def send_message(self, chat_id, text, **k):
         self.sent.append((chat_id, text, k))
@@ -521,6 +525,38 @@ async def test_guard_allows_subscribed(db):
     msg = FakeMessage(text="hi")
     await cz.on_guard(make_update(7, msg), ctx)  # 不抛出
     assert not msg.replies
+
+
+@pytest.mark.asyncio
+async def test_guard_allows_restricted_member_when_is_member(db):
+    """受限但仍在频道内的用户应视为已订阅。"""
+    cz = make_cz(db)
+    db.set_setting(1, SK_FORCE_SUB_ON, "1")
+    db.set_setting(1, SK_FORCE_SUB,
+                   json.dumps([{"title": "f", "chat": "@c", "url": "https://t.me/c"}]))
+    ctx = make_ctx(FakeBot(member_status="restricted", member_is_member=True))
+    msg = FakeMessage(text="hi")
+
+    await cz.on_guard(make_update(7, msg), ctx)
+
+    assert not msg.replies
+
+
+@pytest.mark.asyncio
+async def test_guard_blocks_restricted_member_when_not_member(db):
+    """restricted 但 is_member=False 的用户仍应被拦截。"""
+    cz = make_cz(db)
+    db.set_setting(1, SK_FORCE_SUB_ON, "1")
+    db.set_setting(1, SK_FORCE_SUB,
+                   json.dumps([{"title": "f", "chat": "@c", "url": "https://t.me/c"}]))
+    ctx = make_ctx(FakeBot(member_status="restricted", member_is_member=False))
+    msg = FakeMessage(text="hi")
+    from telegram.ext import ApplicationHandlerStop
+
+    with pytest.raises(ApplicationHandlerStop):
+        await cz.on_guard(make_update(7, msg), ctx)
+
+    assert msg.replies
 
 
 @pytest.mark.asyncio

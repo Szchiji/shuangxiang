@@ -57,6 +57,19 @@ _FSUB_ALERT_INTERVAL = 3600.0
 _MEDIA_TYPES = ("photo", "video", "animation", "document", "audio", "voice")
 
 
+def _is_joined_member(member) -> bool:
+    """Return whether a Telegram ChatMember represents a joined user.
+
+    Telegram reports users with limited permissions as ``restricted``. A
+    restricted user is still a channel/group member when ``is_member`` is
+    true, so that state must not be treated as an unsubscribed user.
+    """
+    status = getattr(member, "status", None)
+    if status in _JOINED_STATUSES:
+        return True
+    return status == "restricted" and getattr(member, "is_member", False)
+
+
 def extract_media(message):
     """从一条消息中提取媒体类型与 file_id，无媒体时返回 ("", "")。"""
     for mtype in _MEDIA_TYPES:
@@ -839,7 +852,7 @@ class CustomizeModule(BaseModule):
                 continue
             try:
                 member = await ctx.bot.get_chat_member(chat, user_id)
-                if member.status not in _JOINED_STATUSES:
+                if not _is_joined_member(member):
                     missing.append(ch)
             except TelegramError as e:
                 # 无法校验（如机器人不是该频道管理员）→ 放行，避免误锁用户，
