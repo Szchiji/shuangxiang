@@ -340,12 +340,16 @@ class AutoReplyModule(BaseModule):
         return flooding
 
     def _cleanup_flood(self, now: float) -> None:
-        """删除 _flood 中所有时间戳均已过期的用户条目，释放内存。"""
+        """删除过期的消息时间戳和相册判定缓存，释放内存。"""
         _, window = self._flood_limit()
         stale = [uid for uid, ts in self._flood.items()
                  if not any(now - t < window for t in ts)]
         for uid in stale:
             del self._flood[uid]
+        stale_groups = [uid for uid, cached in self._flood_group_cache.items()
+                        if now - cached[2] >= window]
+        for uid in stale_groups:
+            del self._flood_group_cache[uid]
 
     # ── 用户消息拦截 ────────────────────────────────────────
 
@@ -459,6 +463,8 @@ class AutoReplyModule(BaseModule):
         """判断一条自动回复是否命中。
 
         match_type='regex'      → 把 keyword 当作正则（不区分大小写），整条消息完全匹配；
+        match_type='exact'      → 区分大小写的整条消息完全匹配；
+        match_type='startswith' → 区分大小写的消息开头匹配；
         match_type='ci_contains'→ 大小写不敏感子串包含匹配；
         其它（默认 'contains'） → 区分大小写子串包含匹配。无效正则视为不命中。
         """
@@ -471,6 +477,10 @@ class AutoReplyModule(BaseModule):
                 return False
         if match_type == "ci_contains":
             return keyword.lower() in text.lower()
+        if match_type == "exact":
+            return keyword == text
+        if match_type == "startswith":
+            return text.startswith(keyword)
         return keyword in text
 
     @staticmethod

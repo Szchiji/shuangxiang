@@ -57,11 +57,20 @@ class TenantManager:
             return True
         cfg = self._tenant_config(tenant)
         app = build_application(tenant["token"])
-        ModuleLoader(cfg).load_all(app)
+        loader = ModuleLoader(cfg)
+        loader.load_all(app)
+        started = False
         try:
             await app.initialize()
             await app.start()
             await app.updater.start_polling(drop_pending_updates=True)
+            # setup 时应用尚未启动，PTB 不会追踪此时创建的后台任务。
+            for module in loader.loaded_modules.values():
+                run = getattr(module, "run_background", None)
+                if run is not None:
+                    workers = app.bot_data.setdefault("tenant_workers", [])
+                    workers.append(app.create_task(run(app), name=f"{module.name}-{tid}"))
+            started = True
         except TelegramError as e:
             logger.error("[租户#%s] 启动失败: %s", tid, e)
             try:
@@ -69,6 +78,9 @@ class TenantManager:
             except Exception:
                 pass
             return False
+        finally:
+            if not started:
+                await self._cleanup_application(app, tid)
         self.bots[tid] = app
         try:
             self.db.set_tenant_health(tid, clear_error=True)
@@ -134,17 +146,35 @@ class TenantManager:
         except Exception as e:
             logger.warning("清除租户命令菜单失败: %s", e)
 
+    @staticmethod
+    async def _cleanup_application(app: Application, tid: int) -> None:
+        # Application.stop() 会等待所有任务，需先取消无限循环。
+        workers = getattr(app, "bot_data", {}).pop("tenant_workers", [])
+        for worker in workers:
+            worker.cancel()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        # 启动可能只完成了一部分；一项清理失败不能跳过后续资源释放。
+        if app.updater and app.updater.running:
+            try:
+                await app.updater.stop()
+            except Exception as e:
+                logger.warning("[租户#%s] 停止轮询时出错: %s", tid, e)
+        if app.running:
+            try:
+                await app.stop()
+            except Exception as e:
+                logger.warning("[租户#%s] 停止应用时出错: %s", tid, e)
+        try:
+            await app.shutdown()
+        except Exception as e:
+            logger.warning("[租户#%s] 关闭应用时出错: %s", tid, e)
+
     async def stop_tenant(self, tid: int) -> None:
         app = self.bots.pop(tid, None)
         if not app:
             return
-        try:
-            if app.updater and app.updater.running:
-                await app.updater.stop()
-            await app.stop()
-            await app.shutdown()
-        except Exception as e:
-            logger.warning("[租户#%s] 停止时出错: %s", tid, e)
+        await self._cleanup_application(app, tid)
 
     async def load_all(self) -> None:
         tenants = self.db.get_active_tenants()

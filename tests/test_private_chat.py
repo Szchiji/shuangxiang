@@ -347,3 +347,113 @@ async def test_admin_dm_media_returns_file_id(db):
     await mod._admin_reply_dm(update, None)
     assert "file_id" in captured["text"]
     assert "PHOTO_FILE_ID_XYZ" in captured["text"]
+
+
+@pytest.mark.asyncio
+async def test_admin_dm_album_reply_is_merged(db):
+    """管理员在 DM 回复相册时，后续无回复标记的分片仍属于同一相册。"""
+    mod = make_module(db)
+    mod._album_delay = 10.0
+    db.save_message_map(1, 900, USER.id, 10)
+    acknowledgements = []
+
+    async def record_ack(msg):
+        acknowledgements.append(msg.message_id)
+
+    mod._ack = record_ack
+    ctx = make_ctx(FakeBot())
+    first = FakeMessage(
+        200, chat_id=99, media_group_id="DM_REPLY",
+        reply_to_message=FakeMessage(900))
+    second = FakeMessage(201, chat_id=99, media_group_id="DM_REPLY")
+    # 无回复标记的后续图片不应被误当作获取 file_id 的独立媒体。
+    second.photo = [types.SimpleNamespace(file_id="TEST_PHOTO")]
+    second.video = second.animation = second.document = None
+    second.audio = second.voice = None
+    for msg in (first, second):
+        await mod._admin_reply_dm(types.SimpleNamespace(message=msg), ctx)
+    assert ctx.bot.of("copy_message") == []
+    assert second.replies == []
+    assert acknowledgements == []
+    for buf in mod._albums.values():
+        buf["task"].cancel()
+    await mod._flush_admin_album_later(ctx, "DM_REPLY")
+    assert ctx.bot.of("copy_messages") == [{
+        "chat_id": USER.id, "from_chat_id": 99, "message_ids": [200, 201]}]
+    assert acknowledgements == [201]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("album", [False, True])
+async def test_closed_topic_is_reopened_before_forward_retry(db, album):
+    """新消息/相册进入已关闭的会话，应恢复原话题再转发并给回执。"""
+    from telegram.error import BadRequest
+
+    class ClosedTopicBot(FakeBot):
+        closed = True
+
+        async def reopen_forum_topic(self, **kwargs):
+            self.calls.append(("reopen_forum_topic", kwargs))
+            self.closed = False
+            return True
+
+        async def forward_message(self, **kwargs):
+            if self.closed:
+                raise BadRequest("Topic_closed")
+            return await super().forward_message(**kwargs)
+
+        async def forward_messages(self, **kwargs):
+            if self.closed:
+                raise BadRequest("Topic_closed")
+            return await super().forward_messages(**kwargs)
+
+    mod = make_module(db, manage_group=-100)
+    db.set_topic(1, 500, USER.id)
+    ctx = make_ctx(ClosedTopicBot())
+    msg = FakeMessage(300, text="新消息")
+    if album:
+        second = FakeMessage(301)
+        mod._albums["CLOSED"] = {"user": USER, "messages": [msg, second]}
+        await mod._flush_album_later(ctx, "CLOSED")
+        ack_msg = second
+        method = "forward_messages"
+    else:
+        await mod._incoming_user(types.SimpleNamespace(message=msg, effective_user=USER), ctx)
+        ack_msg = msg
+        method = "forward_message"
+    assert ctx.bot.of("reopen_forum_topic") == [{
+        "chat_id": -100, "message_thread_id": 500}]
+    assert len(ctx.bot.of(method)) == 1
+    assert db.get_user_topic(1, USER.id) == 500
+    assert ctx.bot.of("create_forum_topic") == []
+    assert any("已发送成功" in reply for reply in ack_msg.replies)
+    await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("album", [False, True])
+async def test_other_forward_errors_do_not_reopen_topic(db, album):
+    """无关转发错误继续向上传递，不把所有失败都当作话题关闭。"""
+    from telegram.error import BadRequest
+
+    class FailingBot(FakeBot):
+        async def forward_message(self, **kwargs):
+            raise BadRequest("Message to forward not found")
+
+        async def forward_messages(self, **kwargs):
+            raise BadRequest("Message to forward not found")
+
+        async def reopen_forum_topic(self, **kwargs):
+            self.calls.append(("reopen_forum_topic", kwargs))
+
+    mod = make_module(db, manage_group=-100)
+    db.set_topic(1, 500, USER.id)
+    ctx = make_ctx(FailingBot())
+    msg = FakeMessage(300)
+    with pytest.raises(BadRequest, match="Message to forward not found"):
+        if album:
+            await mod._forward_album_to_topic(ctx, -100, USER, [msg, FakeMessage(301)])
+        else:
+            await mod._forward_to_topic(ctx, -100, USER, msg)
+    assert ctx.bot.of("reopen_forum_topic") == []
+    assert msg.replies == []

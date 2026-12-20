@@ -366,7 +366,9 @@ class Database:
                     bot_name      TEXT,
                     owner_user_id INTEGER NOT NULL,
                     is_active     INTEGER DEFAULT 1,
-                    created_at    TEXT DEFAULT (datetime('now'))
+                    created_at    TEXT DEFAULT (datetime('now')),
+                    last_error    TEXT DEFAULT '',
+                    last_health_at TEXT
                 )""")
             # 仅复制两张表共有的列；owner_user_id 缺失/为空时回退到 admin_id。
             owner_expr = ("COALESCE(owner_user_id, admin_id)"
@@ -380,11 +382,13 @@ class Database:
                 owner_expr,
                 "is_active" if "is_active" in cols else "1",
                 "created_at" if "created_at" in cols else "datetime('now')",
+                "last_error" if "last_error" in cols else "''",
+                "last_health_at" if "last_health_at" in cols else "NULL",
             ])
             conn.execute(
                 f"""INSERT INTO tenants__new
                     (id, token, bot_id, bot_username, bot_name,
-                     owner_user_id, is_active, created_at)
+                     owner_user_id, is_active, created_at, last_error, last_health_at)
                     SELECT {select_cols} FROM tenants""")
             conn.execute("DROP TABLE tenants")
             conn.execute("ALTER TABLE tenants__new RENAME TO tenants")
@@ -415,22 +419,37 @@ class Database:
 
     def _seed_default_filters(self, tenant_id) -> None:
         """为单个租户预置默认过滤词（幂等，见 _seed_default_filters_for_all_tenants）。"""
-        if self.get_bool_setting(tenant_id, _SK_DEFAULT_FILTERS_SEEDED, False):
-            return
         with self._conn() as c:
+            # 检查标记、插入词库和写标记必须同属一个写事务，失败可整体回滚；
+            # 提前获取写锁也避免并发预置都读到未完成标记而重复插入。
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute(
+                "SELECT value FROM tenant_kv WHERE tenant_id=? AND key=?",
+                (tenant_id, _SK_DEFAULT_FILTERS_SEEDED)).fetchone()
+            if row and row["value"] in ("1", "true", "True", "on", "yes"):
+                return
             c.executemany(
                 "INSERT INTO filters(tenant_id, keyword, match_type) VALUES(?,?,?)",
                 [(tenant_id, kw, "contains") for kw in DEFAULT_FILTER_KEYWORDS])
-        self.set_setting(tenant_id, _SK_DEFAULT_FILTERS_SEEDED, "1")
+            c.execute(
+                """INSERT INTO tenant_kv(tenant_id,key,value) VALUES(?,?,'1')
+                   ON CONFLICT(tenant_id,key) DO UPDATE SET value=excluded.value""",
+                (tenant_id, _SK_DEFAULT_FILTERS_SEEDED))
 
     # ── 通用租户键值设置（用于过滤器开关等）─────────────────
 
     def set_setting(self, tenant_id, key, value):
+        self.set_settings(tenant_id, {key: value})
+
+    def set_settings(self, tenant_id, updates):
+        """一次性提交已校验的设置；任一字段写入失败则整体回滚。"""
+        if not updates:
+            return
         with self._conn() as c:
-            c.execute(
+            c.executemany(
                 """INSERT INTO tenant_kv(tenant_id,key,value) VALUES(?,?,?)
                    ON CONFLICT(tenant_id,key) DO UPDATE SET value=excluded.value""",
-                (tenant_id, key, str(value)))
+                [(tenant_id, key, str(value)) for key, value in updates.items()])
 
     def get_setting(self, tenant_id, key, default=None):
         with self._conn() as c:

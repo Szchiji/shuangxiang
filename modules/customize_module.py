@@ -371,6 +371,7 @@ class CustomizeModule(BaseModule):
     # ── 自动回复（带按钮）──────────────────────────────────
 
     async def _show_ar(self, q, ctx) -> None:
+        ctx.user_data.pop("cz", None)
         await q.answer()
         rows = self.db.get_auto_replies(self.tenant_id)
         lines, kb = [], []
@@ -419,7 +420,8 @@ class CustomizeModule(BaseModule):
             await self._show_ar(q, ctx)
             return
         ctx.user_data["cz"] = {
-            "flow": "ar", "step": "keyword", "buf": {"edit_id": rid}}
+            "flow": "ar", "step": "keyword",
+            "buf": {"edit_id": rid, "stop": row["stop"]}}
         await q.answer()
         await q.edit_message_text(
             f"✏️ *编辑自动回复*「{row['keyword']}」（第 1/4 步）\n\n"
@@ -473,6 +475,7 @@ class CustomizeModule(BaseModule):
                             json.dumps(channels, ensure_ascii=False))
 
     async def _show_fsub(self, q, ctx) -> None:
+        ctx.user_data.pop("cz", None)
         await q.answer()
         on = self.db.get_bool_setting(self.tenant_id, SK_FORCE_SUB_ON, False)
         channels = self._load_fsub()
@@ -688,7 +691,7 @@ class CustomizeModule(BaseModule):
             if edit_id:
                 self.db.update_auto_reply(
                     self.tenant_id, edit_id, buf["keyword"], buf["reply"],
-                    buf.get("match_type", "contains"), 0, buttons_json,
+                    buf.get("match_type", "contains"), buf.get("stop", 0), buttons_json,
                     buf.get("media_type", ""), buf.get("media_id", ""))
                 verb = "已更新"
             else:

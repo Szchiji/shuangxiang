@@ -40,3 +40,35 @@ def test_rebuild_legacy_tenants_admin_id(tmp_path):
         assert "admin_id" not in cols
     finally:
         Database._instance = None
+
+
+def test_rebuild_legacy_tenants_preserves_health_state(tmp_path):
+    """移除遗留列时不能丢失已存在的租户健康信息。"""
+    db_path = str(tmp_path / "legacy_health.db")
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            CREATE TABLE tenants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token TEXT NOT NULL UNIQUE,
+                admin_id INTEGER NOT NULL,
+                owner_user_id INTEGER,
+                last_error TEXT DEFAULT '',
+                last_health_at TEXT
+            );
+            INSERT INTO tenants
+                (token, admin_id, owner_user_id, last_error, last_health_at)
+            VALUES ('test-legacy', 42, 7, 'polling failed', '2025-01-02 03:04:05');
+        """)
+
+    Database._instance = None
+    try:
+        db = Database(db_path=db_path)
+        row = db.get_tenant(1)
+        assert row["owner_user_id"] == 7
+        assert row["last_error"] == "polling failed"
+        assert row["last_health_at"] == "2025-01-02 03:04:05"
+        assert db.platform_stats()["tenants_unhealthy"] == 1
+        db._migrate()
+        assert db.get_tenant(1)["last_error"] == "polling failed"
+    finally:
+        Database._instance = None

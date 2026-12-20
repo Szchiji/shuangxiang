@@ -169,3 +169,111 @@ async def test_tick_reschedules_repeat_message_on_send_failure(db):
     assert row["last_message_id"] is None
     # Rescheduled into the future to avoid hammering retries every poll.
     assert row["next_run_at"] is not None
+
+
+@pytest.mark.parametrize("buttons", ["null", "1", '"buttons"', '{"text": "x"}',
+                                     '[null]', '[[null]]', '[["button"]]'])
+def test_build_markup_invalid_structure_is_ignored(buttons):
+    assert build_markup(buttons) is None
+
+
+@pytest.mark.asyncio
+async def test_tick_continues_after_unexpected_task_error(db):
+    tenant_id = db.add_tenant(
+        token="fake", owner_user_id=6, bot_id=6,
+        bot_username="testbot6", bot_name="Test Bot 6")
+    failed_sid = db.add_scheduled_message(
+        tenant_id, target_type="group", target_chat_id=-1,
+        content="broken", repeat=0)
+    good_sid = db.add_scheduled_message(
+        tenant_id, target_type="group", target_chat_id=-1,
+        content="healthy", repeat=0)
+
+    class PartiallyFailingBot(_FakeBot):
+        async def send_message(self, **kw):
+            if kw["text"] == "broken":
+                raise ValueError("invalid local message data")
+            return await super().send_message(**kw)
+
+    mod = _make_module({"tenant_id": tenant_id})
+    mod.db = db
+    bot = PartiallyFailingBot()
+    await mod._tick(types.SimpleNamespace(bot=bot))
+
+    assert [kw["text"] for _, kw in bot.sent] == ["healthy"]
+    assert db.get_scheduled_message(tenant_id, failed_sid)["enabled"] == 1
+    assert db.get_scheduled_message(tenant_id, good_sid)["enabled"] == 0
+
+
+@pytest.mark.asyncio
+async def test_restored_module_sends_overdue_but_not_future_or_disabled_tasks(db):
+    tenant_id = db.add_tenant(
+        token="fake", owner_user_id=7, bot_id=7,
+        bot_username="testbot7", bot_name="Test Bot 7")
+    overdue_sid = db.add_scheduled_message(
+        tenant_id, target_type="group", target_chat_id=-1,
+        content="overdue", repeat=1, next_run_at="2000-01-01 00:00:00")
+    db.add_scheduled_message(
+        tenant_id, target_type="group", target_chat_id=-1,
+        content="future", repeat=0, next_run_at="2999-01-01 00:00:00")
+    db.add_scheduled_message(
+        tenant_id, target_type="group", target_chat_id=-1,
+        content="disabled", repeat=0, enabled=0)
+
+    bot = _FakeBot()
+    app = types.SimpleNamespace(bot=bot)
+    for _ in range(2):
+        mod = _make_module({"tenant_id": tenant_id})
+        mod.db = db
+        await mod._tick(app)
+
+    assert [kw["text"] for _, kw in bot.sent] == ["overdue"]
+    row = db.get_scheduled_message(tenant_id, overdue_sid)
+    assert row["enabled"] == 1
+    assert row["next_run_at"] > "2000-01-01 00:00:00"
+
+
+@pytest.mark.asyncio
+async def test_tick_sends_text_when_button_structure_is_invalid(db):
+    tenant_id = db.add_tenant(
+        token="fake", owner_user_id=8, bot_id=8,
+        bot_username="testbot8", bot_name="Test Bot 8")
+    sid = db.add_scheduled_message(
+        tenant_id, target_type="group", target_chat_id=-1,
+        content="still send", buttons='[[null]]', repeat=0)
+    mod = _make_module({"tenant_id": tenant_id})
+    mod.db = db
+    bot = _FakeBot()
+
+    await mod._tick(types.SimpleNamespace(bot=bot))
+
+    assert len(bot.sent) == 1
+    assert bot.sent[0][1]["reply_markup"] is None
+    assert db.get_scheduled_message(tenant_id, sid)["enabled"] == 0
+
+
+@pytest.mark.asyncio
+async def test_tick_continues_sending_when_previous_delete_fails(db):
+    tenant_id = db.add_tenant(
+        token="fake", owner_user_id=9, bot_id=9,
+        bot_username="testbot9", bot_name="Test Bot 9")
+    sid = db.add_scheduled_message(
+        tenant_id, target_type="group", target_chat_id=-1,
+        content="replacement", delete_previous=1, repeat=0)
+    db.mark_scheduled_message_sent(tenant_id, sid, message_id=555, next_run_at=None)
+
+    class DeleteFailingBot(_FakeBot):
+        async def delete_message(self, **kw):
+            raise TelegramError("previous message cannot be deleted")
+
+    mod = _make_module({"tenant_id": tenant_id})
+    mod.db = db
+    bot = DeleteFailingBot()
+    app = types.SimpleNamespace(bot=bot)
+    await mod._tick(app)
+    await mod._tick(app)
+
+    assert len(bot.sent) == 1
+    row = db.get_scheduled_message(tenant_id, sid)
+    assert row["last_message_id"] == 101
+    assert row["enabled"] == 0

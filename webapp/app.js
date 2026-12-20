@@ -694,12 +694,19 @@ document.getElementById('save-welcome-media')?.addEventListener('click', async (
 });
 
 document.getElementById('clear-welcome-media')?.addEventListener('click', async () => {
-  document.getElementById('welcome-media-type').value = '';
-  document.getElementById('welcome-media-id').value = '';
-  await saveSettingsPartial({
+  const typeEl = document.getElementById('welcome-media-type');
+  const idEl = document.getElementById('welcome-media-id');
+  const previousType = typeEl.value;
+  const previousId = idEl.value;
+  const saved = await saveSettingsPartial({
     welcome_media_type: '',
     welcome_media_id: '',
   }, 'welcome-media-msg', '✅ 已清除封面');
+  // Preserve both failed saves and a newer draft typed while the request was pending.
+  if (saved && typeEl.value === previousType && idEl.value === previousId) {
+    typeEl.value = '';
+    idEl.value = '';
+  }
 });
 
 document.getElementById('save-security-settings')?.addEventListener('click', async () => {
@@ -860,7 +867,8 @@ async function loadAutoReplies() {
 }
 
 function matchLabel(t) {
-  return { contains: '包含', exact: '完全匹配', startswith: '开头匹配', regex: '正则' }[t] || t;
+  return { contains: '包含', ci_contains: '忽略大小写包含', exact: '完全匹配',
+    startswith: '开头匹配', regex: '正则' }[t] || t;
 }
 
 async function deleteAR(id) {
@@ -1375,8 +1383,8 @@ function renderFsubList() {
     delBtn.textContent = '🗑';
     delBtn.addEventListener('click', () => {
       if (!window.confirm('确定要删除这个频道吗？')) return;
-      _fsubChannels.splice(i, 1);
-      saveFsubChannels();
+      const channels = _fsubChannels.filter((_, index) => index !== i);
+      return saveFsubChannels(channels, 'fsub-list-msg');
     });
 
     actions.append(editBtn, delBtn);
@@ -1385,17 +1393,19 @@ function renderFsubList() {
   });
 }
 
-async function saveFsubChannels() {
-  renderFsubList();
-  const lines = _fsubChannels.map(ch => {
+async function saveFsubChannels(channels, msgId = 'fsub-msg') {
+  const lines = channels.map(ch => {
     const parts = [ch.title || '', ch.chat, ch.url || ''];
     return parts.join(' | ');
   });
-  const msgEl = document.getElementById('fsub-msg');
+  const msgEl = document.getElementById(msgId);
   msgEl.className = 'msg';
   msgEl.textContent = '保存中…';
   const res = await api('POST', '/settings', { force_sub_text: lines.join('\n') });
   if (res.ok) {
+    // Only committed server state belongs in the list; keep failed drafts editable.
+    _fsubChannels = channels;
+    renderFsubList();
     msgEl.className = 'msg ok';
     msgEl.textContent = '✅ 已保存';
     tg?.HapticFeedback?.notificationOccurred('success');
@@ -1428,9 +1438,10 @@ document.getElementById('fsub-save-btn')?.addEventListener('click', async () => 
   const title = document.getElementById('fsub-add-title').value.trim();
   const url   = document.getElementById('fsub-add-url').value.trim();
   const next = { title, chat, url };
-  if (_fsubEditIndex === null) _fsubChannels.push(next);
-  else _fsubChannels.splice(_fsubEditIndex, 1, next);
-  if (await saveFsubChannels()) resetFsubEditor();
+  const channels = _fsubChannels.slice();
+  if (_fsubEditIndex === null) channels.push(next);
+  else channels.splice(_fsubEditIndex, 1, next);
+  if (await saveFsubChannels(channels)) resetFsubEditor();
 });
 
 document.getElementById('fsub-save-settings')?.addEventListener('click', async () => {

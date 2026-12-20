@@ -27,7 +27,7 @@ logger = logging.getLogger("shuangxiang.scheduled_message")
 
 # 到期检查的轮询间隔（秒）。定时消息以“分钟”为最小粒度，无需更频繁地检查。
 _POLL_INTERVAL = 30
-# 首次检查前的延迟，确保 Application 已完成 initialize()/start()。
+# 首次检查前的延迟，避免启动时与其他初始化请求集中发送。
 _STARTUP_DELAY = 5
 
 
@@ -39,6 +39,12 @@ def build_markup(buttons_raw: str) -> InlineKeyboardMarkup | None:
         rows = json.loads(buttons_raw)
     except (TypeError, ValueError):
         return None
+    if not isinstance(rows, list) or any(
+        not isinstance(row, list)
+        or any(not isinstance(button, dict) for button in row)
+        for row in rows
+    ):
+        return None
     keyboard = rows_to_keyboard(rows)
     return InlineKeyboardMarkup(keyboard) if keyboard else None
 
@@ -48,13 +54,12 @@ class ScheduledMessageModule(BaseModule):
     def setup(self, app: Application) -> None:
         self.db = Database()
         self.tenant_id = self.config.get("tenant_id")
+
+    async def run_background(self, app: Application) -> None:
+        """仅在租户轮询成功后由 TenantManager 启动，停用时由其取消。"""
         if self.tenant_id is None:
             logger.warning("缺少 tenant_id，定时消息模块未启动")
             return
-        app.create_task(
-            self._loop(app), name=f"scheduled-message-loop-{self.tenant_id}")
-
-    async def _loop(self, app: Application) -> None:
         await asyncio.sleep(_STARTUP_DELAY)
         while True:
             try:
@@ -66,7 +71,12 @@ class ScheduledMessageModule(BaseModule):
     async def _tick(self, app: Application) -> None:
         due = self.db.get_due_scheduled_messages(self.tenant_id)
         for row in due:
-            await self._send_one(app, row)
+            try:
+                await self._send_one(app, row)
+            except Exception:
+                # 单条任务异常不能阻塞同一租户后续到期任务；保留任务供下次重试。
+                logger.exception(
+                    "[租户#%s] 执行定时消息(#%s)异常", self.tenant_id, row["id"])
 
     async def _send_one(self, app: Application, row) -> None:
         chat_id = row["target_chat_id"]

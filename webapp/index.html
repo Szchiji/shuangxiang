@@ -222,6 +222,7 @@
               <select id="ar-filter-match">
                 <option value="">全部匹配方式</option>
                 <option value="contains">包含</option>
+                <option value="ci_contains">忽略大小写包含</option>
                 <option value="exact">完全匹配</option>
                 <option value="startswith">开头匹配</option>
                 <option value="regex">正则表达式</option>
@@ -248,6 +249,7 @@
             <label class="field-label">匹配方式
               <select id="ar-match">
                 <option value="contains">包含</option>
+                <option value="ci_contains">忽略大小写包含</option>
                 <option value="exact">完全匹配</option>
                 <option value="startswith">开头匹配</option>
                 <option value="regex">正则表达式</option>
@@ -349,6 +351,7 @@
             </div>
           </div>
           <div class="card" id="fsub-list-view">
+            <div id="fsub-list-msg" class="msg"></div>
             <div id="fsub-list"></div>
           </div>
 
@@ -726,6 +729,6 @@
 
     <div id="error-msg" style="display:none" class="error-box"></div>
   </div>
-  <script src="/static/app.js?v=20260909"></script>
+  <script src="/static/app.js?v=20261221"></script>
 </body>
 </html>

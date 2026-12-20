@@ -497,3 +497,56 @@ async def test_no_intercept_log_when_message_not_blocked(db):
     msg = FakeMessage(1, text="正常的消息内容")
     await mod.on_message(make_update(7, msg), ctx)
     assert db.get_intercept_logs(1) == []
+
+
+# ── Web 匹配模式与防刷屏缓存回归 ─────────────────────────────
+
+@pytest.mark.parametrize(
+    ("match_type", "text", "expected"),
+    [
+        ("exact", "价格", True),
+        ("exact", "请问价格", False),
+        ("exact", "价格多少", False),
+        ("startswith", "价格多少", True),
+        ("startswith", "请问价格", False),
+        ("contains", "请问价格多少", True),
+        ("contains", "HELLO", False),
+        ("ci_contains", "HELLO", True),
+        ("exact", "HELLO", False),
+        ("startswith", "HELLO world", False),
+    ],
+)
+def test_auto_reply_web_and_bot_match_modes(match_type, text, expected):
+    keyword = "hello" if "HELLO" in text else "价格"
+    row = {"keyword": keyword, "match_type": match_type}
+    assert AutoReplyModule._matches(row, text) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("match_type", ["exact", "startswith"])
+@pytest.mark.parametrize("message_field", ["text", "caption"])
+async def test_auto_reply_restrictive_modes_do_not_intercept_substring(
+    db, match_type, message_field,
+):
+    mod = make_module(db)
+    db.add_auto_reply(1, "价格", "见官网", match_type)
+    msg = FakeMessage(1, **{message_field: "请问价格多少"})
+    await mod.on_message(make_update(7, msg), make_ctx(FakeBot()))
+    assert not msg.replies
+    assert not msg.media_replies
+
+
+def test_cleanup_flood_removes_expired_album_cache(db):
+    mod = make_module(db)
+    mod._is_flooding(7, media_group_id="old", now=100.0)
+    # 同一用户仍有新消息，但旧相册缓存已过期，也应单独清理。
+    mod._is_flooding(7, now=104.0)
+    mod._is_flooding(8, media_group_id="recent", now=104.0)
+    mod._is_flooding(9, media_group_id="expired", now=100.0)
+    mod._cleanup_flood(now=106.0)
+    assert 7 in mod._flood
+    assert 8 in mod._flood
+    assert 9 not in mod._flood
+    assert 7 not in mod._flood_group_cache
+    assert 9 not in mod._flood_group_cache
+    assert mod._flood_group_cache[8] == ("recent", False, 104.0)

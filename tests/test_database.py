@@ -2,6 +2,8 @@
 
 import sqlite3
 
+import pytest
+
 from core.database import DEFAULT_FILTER_KEYWORDS
 
 
@@ -292,3 +294,23 @@ def test_platform_tenant_list_and_health(db):
     stats = db.platform_stats()
     assert stats["tenants_total"] >= 2
     assert stats["tenants_unhealthy"] >= 1
+
+
+def test_default_filter_seeding_rolls_back_if_marker_write_fails(db):
+    """词库和完成标记必须一起提交，避免失败后重试插入重复词。"""
+    with db._conn() as c:
+        c.execute("""CREATE TRIGGER fail_seed_marker BEFORE INSERT ON tenant_kv
+                     WHEN NEW.key='default_filters_seeded'
+                     BEGIN SELECT RAISE(ABORT, 'marker write failed'); END""")
+
+    with pytest.raises(sqlite3.IntegrityError, match="marker write failed"):
+        db._seed_default_filters(1)
+
+    assert db.get_filters(1) == []
+    assert db.get_setting(1, "default_filters_seeded") is None
+    with db._conn() as c:
+        c.execute("DROP TRIGGER fail_seed_marker")
+    db._seed_default_filters(1)
+    db._seed_default_filters(1)
+    assert len(db.get_filters(1)) == len(DEFAULT_FILTER_KEYWORDS)
+    assert db.get_bool_setting(1, "default_filters_seeded", False) is True

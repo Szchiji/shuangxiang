@@ -56,9 +56,9 @@ async def main():
     logger.info("数据库路径：%s", config["db_path"])
 
     # 5. 启动平台主机器人 + 所有已有租户机器人
+    webapp_runner = None
     try:
         # 可选：启动 Web 管理后台
-        webapp_runner = None
         webapp_cfg = config.get("webapp", {})
         if (webapp_cfg.get("enabled")
                 or os.getenv("WEBAPP_ENABLED", "").lower() in ("1", "true")
@@ -72,30 +72,33 @@ async def main():
                 platform_admin_id=config.get("bot", {}).get("admin_id"),
             )
         async with bot.app:
-            await bot.app.initialize()
-            await bot.app.start()
-            await bot.app.updater.start_polling(drop_pending_updates=True)
-            logger.info("平台主机器人已启动")
-
-            await _clear_platform_commands(bot.app.bot)
-
-            await _store_platform_username(bot.app.bot)
-
-            await tm.load_all()
-
             try:
+                await bot.app.start()
+                await bot.app.updater.start_polling(drop_pending_updates=True)
+                logger.info("平台主机器人已启动")
+
+                await _clear_platform_commands(bot.app.bot)
+                await _store_platform_username(bot.app.bot)
+                await tm.load_all()
                 await asyncio.Event().wait()
             finally:
-                await tm.stop_all()
-                await bot.app.updater.stop()
-                await bot.app.stop()
-                if webapp_runner is not None:
-                    await webapp_runner.cleanup()
+                try:
+                    await tm.stop_all()
+                finally:
+                    try:
+                        if bot.app.updater and bot.app.updater.running:
+                            await bot.app.updater.stop()
+                    finally:
+                        if bot.app.running:
+                            await bot.app.stop()
     except InvalidToken:
         logger.error(
             "平台主机器人 Token 无效（Unauthorized）。请检查环境变量 BOT_TOKEN "
             "或 config.yaml 中的 bot.token 是否正确、是否已被 BotFather 撤销。")
         raise SystemExit(1)
+    finally:
+        if webapp_runner is not None:
+            await webapp_runner.cleanup()
 
 
 if __name__ == "__main__":

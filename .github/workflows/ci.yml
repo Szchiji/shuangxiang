@@ -30,3 +30,12 @@ jobs:
 
       - name: Run tests
         run: pytest -q
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check Web UI
+        run: |
+          node --check webapp/app.js
+          node --test tests/webapp_ui.test.cjs

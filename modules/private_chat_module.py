@@ -20,7 +20,7 @@ from telegram import (
     Update,
     WebAppInfo,
 )
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -1051,23 +1051,46 @@ class PrivateChatModule(BaseModule):
         thread_id = await self._ensure_topic(ctx, group, user)
         await self._maybe_topic_reply_hint(ctx, group, thread_id, msg)
         await self._maybe_forward_hint(ctx, group, msg, thread_id=thread_id)
-        await ctx.bot.forward_message(
-            chat_id=group, message_thread_id=thread_id,
-            from_chat_id=msg.chat_id, message_id=msg.message_id)
+        try:
+            await ctx.bot.forward_message(
+                chat_id=group, message_thread_id=thread_id,
+                from_chat_id=msg.chat_id, message_id=msg.message_id)
+        except BadRequest as e:
+            if str(e).lower() != "topic_closed":
+                raise
+            await ctx.bot.reopen_forum_topic(chat_id=group, message_thread_id=thread_id)
+            await ctx.bot.forward_message(
+                chat_id=group, message_thread_id=thread_id,
+                from_chat_id=msg.chat_id, message_id=msg.message_id)
 
     async def _forward_album_to_topic(self, ctx, group, user, messages) -> None:
         thread_id = await self._ensure_topic(ctx, group, user)
         first = messages[0]
         await self._maybe_topic_reply_hint(ctx, group, thread_id, first)
         await self._maybe_forward_hint(ctx, group, first, thread_id=thread_id)
-        await ctx.bot.forward_messages(
-            chat_id=group, message_thread_id=thread_id,
-            from_chat_id=first.chat_id,
-            message_ids=[m.message_id for m in messages])
+        try:
+            await ctx.bot.forward_messages(
+                chat_id=group, message_thread_id=thread_id,
+                from_chat_id=first.chat_id,
+                message_ids=[m.message_id for m in messages])
+        except BadRequest as e:
+            if str(e).lower() != "topic_closed":
+                raise
+            await ctx.bot.reopen_forum_topic(chat_id=group, message_thread_id=thread_id)
+            await ctx.bot.forward_messages(
+                chat_id=group, message_thread_id=thread_id,
+                from_chat_id=first.chat_id,
+                message_ids=[m.message_id for m in messages])
 
     async def _admin_reply_dm(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         msg    = update.message
         target = self._resolve_target(update)
+        mgid = getattr(msg, "media_group_id", None)
+        if target is None and mgid:
+            # Telegram 相册的后续分片可能不再携带 reply_to_message。
+            buf = self._albums.get(mgid)
+            if buf and "target" in buf and buf["messages"][0].chat_id == msg.chat_id:
+                target = buf["target"]
         if target is None:
             # 未回复用户消息时：若发送的是媒体，回传 file_id，方便在 Web 后台配置封面/自动回复。
             # 向导会话（customize / 过滤词）由更低 group 的 handler 优先处理，此处不会抢占。
@@ -1086,6 +1109,9 @@ class PrivateChatModule(BaseModule):
                 "⚠️ 请「回复」某条用户消息来回复对应用户。\n"
                 "💡 直接发送图片/视频可获取 file_id，用于后台媒体配置。\n"
                 "可用指令：/ban /unban /info /stats /panel")
+            return
+        if mgid:
+            self._buffer_admin_album(ctx, target, msg)
             return
         try:
             await ctx.bot.copy_message(

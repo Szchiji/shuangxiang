@@ -53,7 +53,10 @@ _WEBAPP_DIR = os.path.join(os.path.dirname(__file__), "..", "webapp")
 _INIT_DATA_MAX_AGE = 3600  # 1 hour
 
 # Allowed values for auto-reply match_type.
-_VALID_MATCH_TYPES = frozenset({"contains", "exact", "startswith", "regex"})
+_VALID_MATCH_TYPES = frozenset({"contains", "ci_contains", "exact", "startswith", "regex"})
+
+_PLATFORM_TOKEN = web.AppKey("platform_token", str)
+_PLATFORM_ADMIN_ID = web.AppKey("platform_admin_id", int | None)
 
 # Allowed values for filter-word match_type (subset of auto-reply types).
 _VALID_FILTER_MATCH_TYPES = frozenset({"contains", "regex"})
@@ -325,8 +328,8 @@ def _auth(request: web.Request, *, min_role: str = "support"):
 
 def _platform_auth(request: web.Request):
     """Auth for /api/platform/* using the platform bot token + super admin id."""
-    token = request.app.get("platform_token") or ""
-    admin_id = request.app.get("platform_admin_id")
+    token = request.app.get(_PLATFORM_TOKEN) or ""
+    admin_id = request.app.get(_PLATFORM_ADMIN_ID)
     if not token or not admin_id:
         raise web.HTTPForbidden(reason="platform api disabled")
     init_data = (request.headers.get("X-Init-Data", "")
@@ -392,11 +395,14 @@ async def _post_settings(request: web.Request):
         body = await request.json()
     except Exception:
         return web.json_response({"error": "invalid JSON"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "settings must be an object"}, status=400)
+    updates = {}
     if SK_WELCOME_TEXT in body:
         welcome_text = _clean_text(body[SK_WELCOME_TEXT], max_len=4000)
         if welcome_text is None:
             return web.json_response({"error": "welcome_text invalid"}, status=400)
-        db.set_setting(tid, SK_WELCOME_TEXT, welcome_text)
+        updates[SK_WELCOME_TEXT] = welcome_text
     if SK_WELCOME_MEDIA_TYPE in body or SK_WELCOME_MEDIA_ID in body:
         media_type = _clean_text(
             body.get(SK_WELCOME_MEDIA_TYPE,
@@ -419,40 +425,40 @@ async def _post_settings(request: web.Request):
             return web.json_response(
                 {"error": "welcome_media_id required when media_type is set"},
                 status=400)
-        db.set_setting(tid, SK_WELCOME_MEDIA_TYPE, media_type)
-        db.set_setting(tid, SK_WELCOME_MEDIA_ID, media_id)
+        updates[SK_WELCOME_MEDIA_TYPE] = media_type
+        updates[SK_WELCOME_MEDIA_ID] = media_id
     if "welcome_btns_text" in body:
         try:
             buttons_json = _normalize_button_text(body["welcome_btns_text"], max_len=2000)
         except ValueError as e:
             return web.json_response({"error": str(e)}, status=400)
-        db.set_setting(tid, SK_WELCOME_BTNS, buttons_json)
+        updates[SK_WELCOME_BTNS] = buttons_json
     elif SK_WELCOME_BTNS in body:
         try:
             buttons_json = _normalize_button_payload(body[SK_WELCOME_BTNS], max_len=2000)
         except ValueError as e:
             return web.json_response({"error": str(e)}, status=400)
-        db.set_setting(tid, SK_WELCOME_BTNS, buttons_json)
+        updates[SK_WELCOME_BTNS] = buttons_json
     if "force_sub_text" in body:
         try:
             force_sub_json = _normalize_force_sub_text(body["force_sub_text"], max_len=5000)
         except ValueError as e:
             return web.json_response({"error": str(e)}, status=400)
-        db.set_setting(tid, SK_FORCE_SUB, force_sub_json)
+        updates[SK_FORCE_SUB] = force_sub_json
     if SK_FORCE_SUB_MSG in body:
         fsub_msg = _clean_text(body[SK_FORCE_SUB_MSG], max_len=500)
         if fsub_msg is None:
             return web.json_response({"error": "force_sub_msg invalid (max 500 chars)"}, status=400)
-        db.set_setting(tid, SK_FORCE_SUB_MSG, fsub_msg)
+        updates[SK_FORCE_SUB_MSG] = fsub_msg
     for key in (SK_ANTIFLOOD, SK_ALPHABET_LATIN, SK_FORCE_SUB_ON,
                 SK_FILTER_AUTO_BAN, SK_BLOCK_VIA_BOT, SK_AWAY_ON):
         if key in body:
-            db.set_setting(tid, key, "1" if body[key] else "0")
+            updates[key] = "1" if body[key] else "0"
     if SK_AWAY_MSG in body:
         away_msg = _clean_text(body[SK_AWAY_MSG], max_len=1000)
         if away_msg is None:
             return web.json_response({"error": "away_msg invalid"}, status=400)
-        db.set_setting(tid, SK_AWAY_MSG, away_msg)
+        updates[SK_AWAY_MSG] = away_msg
     if SK_FLOOD_MAX_MSGS in body or SK_FLOOD_WINDOW in body:
         try:
             raw_n = int(body.get(
@@ -464,8 +470,9 @@ async def _post_settings(request: web.Request):
         except (TypeError, ValueError):
             return web.json_response({"error": "flood limit must be integers"}, status=400)
         n, w = clamp_flood_limit(raw_n, raw_w)
-        db.set_setting(tid, SK_FLOOD_MAX_MSGS, n)
-        db.set_setting(tid, SK_FLOOD_WINDOW, w)
+        updates[SK_FLOOD_MAX_MSGS] = n
+        updates[SK_FLOOD_WINDOW] = w
+    db.set_settings(tid, updates)
     return web.json_response({"ok": True})
 
 
@@ -833,7 +840,7 @@ async def _post_scheduled_messages_import(request: web.Request):
         body = await request.json()
     except Exception:
         return web.json_response({"error": "invalid JSON"}, status=400)
-    items = body.get("items", body if isinstance(body, list) else None)
+    items = body.get("items") if isinstance(body, dict) else body
     if not isinstance(items, list):
         return web.json_response({"error": "items must be a list"}, status=400)
     db = Database()
@@ -1391,7 +1398,7 @@ async def _post_filters_import(request: web.Request):
         body = await request.json()
     except Exception:
         return web.json_response({"error": "invalid JSON"}, status=400)
-    items = body.get("items", body if isinstance(body, list) else None)
+    items = body.get("items") if isinstance(body, dict) else body
     if not isinstance(items, list):
         return web.json_response({"error": "items must be a list"}, status=400)
     db = Database()
@@ -1441,7 +1448,7 @@ async def _post_auto_replies_import(request: web.Request):
         body = await request.json()
     except Exception:
         return web.json_response({"error": "invalid JSON"}, status=400)
-    items = body.get("items", body if isinstance(body, list) else None)
+    items = body.get("items") if isinstance(body, dict) else body
     if not isinstance(items, list):
         return web.json_response({"error": "items must be a list"}, status=400)
     db = Database()
@@ -1498,8 +1505,8 @@ def create_app(*, platform_token: str | None = None,
                platform_admin_id: int | None = None) -> web.Application:
     """Build and return the aiohttp Application (not yet running)."""
     app = web.Application(middlewares=[_tenant_middleware, _static_no_cache_middleware])
-    app["platform_token"] = platform_token or ""
-    app["platform_admin_id"] = platform_admin_id
+    app[_PLATFORM_TOKEN] = platform_token or ""
+    app[_PLATFORM_ADMIN_ID] = platform_admin_id
 
     # Serve the admin panel SPA
     app.router.add_get("/", _serve_index)

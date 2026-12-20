@@ -378,6 +378,43 @@ async def test_wizard_ar_edit_updates_existing(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [0, 1])
+async def test_wizard_ar_edit_preserves_stop(db, stop):
+    cz = make_cz(db)
+    ctx = make_ctx()
+    rid = db.add_auto_reply(1, "旧词", "旧回复", "contains", stop)
+    await cz._start_ar_edit(_CbQuery(99, f"cz:ar:edit:{rid}"), ctx, rid)
+    state = ctx.user_data["cz"]
+    await cz._wizard_ar(FakeMessage(text="新词"), ctx, state)
+    await cz._pick_ar_match(_CbQuery(99, "cz:ar:mt:contains"), ctx, "contains")
+    await cz._wizard_ar(FakeMessage(text="新回复"), ctx, state)
+    await cz._wizard_ar(FakeMessage(text="跳过"), ctx, state)
+
+    row = db.get_auto_replies(1)[0]
+    assert row["id"] == rid
+    assert row["reply"] == "新回复"
+    assert row["stop"] == stop
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("panel", ["ar", "fsub"])
+async def test_panel_navigation_exits_wizard(db, panel):
+    cz = make_cz(db)
+    ctx = make_ctx(FakeBot())
+    ctx.user_data["cz"] = {"flow": "welcome"}
+    ctx.user_data["other"] = "keep"
+    q = _CbQuery(99, f"cz:{panel}")
+    await cz.on_cb(types.SimpleNamespace(callback_query=q), ctx)
+
+    assert "cz" not in ctx.user_data
+    assert ctx.user_data["other"] == "keep"
+    msg = FakeMessage(text="普通消息")
+    await cz.on_wizard(make_update(99, msg), ctx)
+    assert not msg.replies
+    assert db.get_setting(1, SK_WELCOME_TEXT, "") == ""
+
+
+@pytest.mark.asyncio
 async def test_wizard_ar_reply_accepts_media(db):
     import types as _t
     cz = make_cz(db)

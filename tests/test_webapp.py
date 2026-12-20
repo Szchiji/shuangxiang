@@ -1315,3 +1315,88 @@ async def test_index_and_static_cache_headers(aiohttp_client, app):
     assert "function startCreateFl" in js_body
     assert "function startCreateStaff" in js_body
     assert "function initSidebar" in js_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_fields", [
+    {"welcome_btns_text": "missing button URL"},
+    {"force_sub_msg": "x" * 501},
+    {"away_msg": "x" * 1001},
+    {"flood_window": "not an integer"},
+])
+async def test_settings_validation_failure_preserves_all_fields(
+        aiohttp_client, app, db, tenant_id, init_data_header, invalid_fields):
+    db.set_setting(tenant_id, "welcome_text", "Original welcome")
+    db.set_setting(tenant_id, "antiflood", "1")
+    client = await aiohttp_client(app)
+    resp = await client.post(
+        f"/api/{tenant_id}/settings",
+        headers={"X-Init-Data": init_data_header},
+        json={"welcome_text": "Changed welcome", "antiflood": False, **invalid_fields},
+    )
+    assert resp.status == 400
+    assert db.get_setting(tenant_id, "welcome_text") == "Original welcome"
+    assert db.get_setting(tenant_id, "antiflood") == "1"
+
+
+@pytest.mark.asyncio
+async def test_settings_database_failure_rolls_back_all_fields(
+        aiohttp_client, app, db, tenant_id, init_data_header):
+    db.set_setting(tenant_id, "welcome_text", "Original welcome")
+    db.set_setting(tenant_id, "antiflood", "1")
+    # Simulate a write failure in the isolated database after the first field.
+    with db._conn() as conn:
+        conn.execute("""CREATE TRIGGER fail_settings_insert
+                        BEFORE INSERT ON tenant_kv WHEN NEW.key = 'antiflood'
+                        BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END""")
+    client = await aiohttp_client(app)
+    resp = await client.post(
+        f"/api/{tenant_id}/settings",
+        headers={"X-Init-Data": init_data_header},
+        json={"welcome_text": "Changed welcome", "antiflood": False},
+    )
+    assert resp.status == 500
+    assert db.get_setting(tenant_id, "welcome_text") == "Original welcome"
+    assert db.get_setting(tenant_id, "antiflood") == "1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint,item", [
+    ("filters", {"keyword": "test imported filter", "match_type": "contains"}),
+    ("auto_replies", {"keyword": "test imported reply", "reply": "Hello"}),
+    ("scheduled_messages", {"target_chat_id": "@testgroup", "content": "Hello"}),
+])
+async def test_import_accepts_top_level_list(
+        aiohttp_client, app, db, tenant_id, init_data_header, endpoint, item):
+    client = await aiohttp_client(app)
+    resp = await client.post(
+        f"/api/{tenant_id}/{endpoint}/import",
+        headers={"X-Init-Data": init_data_header},
+        json=[item],
+    )
+    assert resp.status == 200
+    assert await resp.json() == {"ok": True, "imported": 1, "errors": []}
+    exported = await client.get(
+        f"/api/{tenant_id}/{endpoint}/export",
+        headers={"X-Init-Data": init_data_header},
+    )
+    rows = (await exported.json())["items"]
+    assert any(all(row.get(key) == value for key, value in item.items()) for row in rows)
+
+
+async def test_bot_match_type_round_trip(aiohttp_client, app, db, tenant_id, init_data_header):
+    from pathlib import Path
+
+    db.add_auto_reply(tenant_id, "Hello", "world", "ci_contains", 1)
+    client = await aiohttp_client(app)
+    headers = {"X-Init-Data": init_data_header}
+    endpoint = f"/api/{tenant_id}/auto_replies"
+    resp = await client.get(endpoint + "/export", headers=headers)
+    payload = await resp.json()
+    assert payload["items"][0]["match_type"] == "ci_contains"
+    resp = await client.post(endpoint + "/import", headers=headers, json=payload)
+    assert await resp.json() == {"ok": True, "imported": 1, "errors": []}
+    html = (Path(__file__).parents[1] / "webapp/index.html").read_text(encoding="utf8")
+    for select in ("ar-match", "ar-filter-match"):
+        options = html.split(f'<select id="{select}">')[1].split("</select>")[0]
+        assert 'value="ci_contains"' in options
