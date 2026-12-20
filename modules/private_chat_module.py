@@ -34,6 +34,7 @@ from telegram.ext import (
 from core import ui
 from core.base_module import BaseModule
 from core.database import Database
+from core.guard_store import trust_after_reply
 from modules.auto_reply_module import SK_ALPHABET_LATIN, SK_ANTIFLOOD
 from modules.customize_module import (
     SK_WELCOME_BTNS,
@@ -1114,11 +1115,13 @@ class PrivateChatModule(BaseModule):
             self._buffer_admin_album(ctx, target, msg)
             return
         try:
-            await ctx.bot.copy_message(
+            copied = await ctx.bot.copy_message(
                 chat_id=target, from_chat_id=msg.chat_id, message_id=msg.message_id)
         except TelegramError as e:
             await msg.reply_text(f"❌ 发送失败：{e}\n（用户可能已停用或拉黑机器人）")
             return
+        if copied:
+            self._trust_human_reply(target, [msg])
         await self._ack(msg)
 
     # ── 群内话题消息（Topics 模式拥有者回复）────────────────
@@ -1148,11 +1151,13 @@ class PrivateChatModule(BaseModule):
             return
 
         try:
-            await ctx.bot.copy_message(
+            copied = await ctx.bot.copy_message(
                 chat_id=target, from_chat_id=msg.chat_id, message_id=msg.message_id)
         except TelegramError as e:
             await msg.reply_text(f"❌ 发送失败：{e}")
             return
+        if copied:
+            self._trust_human_reply(target, [msg])
         await self._ack(msg)
 
     def _buffer_admin_album(self, ctx, target, msg) -> None:
@@ -1181,21 +1186,37 @@ class PrivateChatModule(BaseModule):
         first = messages[0]
 
         async def _do_copy():
-            await ctx.bot.copy_messages(
+            return await ctx.bot.copy_messages(
                 chat_id=target, from_chat_id=first.chat_id,
                 message_ids=[m.message_id for m in messages])
 
         try:
-            await _do_copy()
+            copied = await _do_copy()
         except TelegramError as e:
             logger.warning("管理员相册转发失败，2 秒后重试: %s", e)
             await asyncio.sleep(2)
             try:
-                await _do_copy()
+                copied = await _do_copy()
             except TelegramError as e2:
                 await first.reply_text(f"❌ 发送失败（已重试）：{e2}")
                 return
+        if copied:
+            self._trust_human_reply(target, messages)
         await self._ack(messages[-1])
+
+    def _trust_human_reply(self, target, messages) -> None:
+        """信任写入与投递重试隔离；普通群成员仍沿用原有中转行为。"""
+        try:
+            for msg in messages:
+                sender = getattr(msg, "from_user", None)
+                if (sender is None or getattr(sender, "is_bot", False)
+                        or not self._is_admin(sender.id)):
+                    return
+            if not messages or self.db.is_banned(self.tenant_id, target):
+                return
+            trust_after_reply(self.db, self.tenant_id, target)
+        except Exception:
+            logger.exception("人工回复后的信任升级失败: tenant=%s user=%s", self.tenant_id, target)
 
     @staticmethod
     async def _ack(msg) -> None:

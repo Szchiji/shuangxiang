@@ -28,12 +28,14 @@ from telegram import InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
     filters,
 )
 
+from core import guard
 from core.base_module import BaseModule
 from core.database import Database
 from modules.customize_module import reply_with_optional_media, rows_to_keyboard
@@ -100,11 +102,15 @@ class AutoReplyModule(BaseModule):
         app.add_handler(CommandHandler("alphabet_latin", self.cmd_alphabet_latin))
         app.add_handler(CommandHandler("filter_auto_ban", self.cmd_filter_auto_ban))
         app.add_handler(CommandHandler("block_via_bot", self.cmd_block_via_bot))
+        app.add_handler(CallbackQueryHandler(self.on_verify, pattern=r'^gd:[0-9a-f]{16}:[0-5]$'))
 
         # 在强制订阅拦截(group=-1)之后、双向转发(group=5)之前执行。
         # 必须与 customize 的 on_guard(group=-1) 处于*不同* group，否则会被其抢占。
         app.add_handler(MessageHandler(
             filters.ChatType.PRIVATE & ~filters.COMMAND, self.on_message), group=0)
+
+    async def on_verify(self, update, ctx):
+        await guard.on_verify(self.db, self.tenant_id, update)
 
     def _admin(self, update: Update) -> bool:
         uid = update.effective_user.id
@@ -380,11 +386,8 @@ class AutoReplyModule(BaseModule):
             self._log_intercept(update, "block_via_bot", text=text, via_bot=via_bot)
             raise ApplicationHandlerStop
 
-        if not text:
-            return
-
         # 1) 字母表过滤：屏蔽含拉丁字母（英文等）的消息（默认关闭）
-        if self.db.get_bool_setting(self.tenant_id, SK_ALPHABET_LATIN, False):
+        if text and self.db.get_bool_setting(self.tenant_id, SK_ALPHABET_LATIN, False):
             if _LATIN_RE.search(text):
                 self._log_intercept(update, "alphabet_latin", text=text, via_bot=via_bot)
                 await msg.reply_text("⚠️ 不支持包含英文/拉丁字母的消息。")
@@ -392,7 +395,7 @@ class AutoReplyModule(BaseModule):
 
         # 2) 过滤违禁词 → 拦截（支持大小写不敏感子串匹配 / 正则）
         text_lower = text.lower()
-        for f in self.db.get_filters(self.tenant_id):
+        for f in self.db.get_filters(self.tenant_id) if text else ():
             if self._filter_matches(f, text, text_lower):
                 # 命中过滤词自动封禁（默认关闭）：同时封禁其借助的群发器机器人。
                 auto_banned = self.db.get_bool_setting(
@@ -408,8 +411,10 @@ class AutoReplyModule(BaseModule):
                 await msg.reply_text("⚠️ 您的消息包含不被允许的内容，未发送。")
                 raise ApplicationHandlerStop
 
+        pending = await guard.screen(self.db, self.tenant_id, update, ctx)
+
         # 3) 自动回复
-        for r in self.db.get_auto_replies(self.tenant_id):
+        for r in self.db.get_auto_replies(self.tenant_id) if text else ():
             if self._matches(r, text):
                 markup = self._reply_markup(r)
                 media_type, media_id = self._media_of(r)
@@ -418,6 +423,8 @@ class AutoReplyModule(BaseModule):
                 # 自动回复命中即视为已处理：不再把关键词消息转发给租户机器人（管理员），
                 # 也不向其发送任何提示。
                 raise ApplicationHandlerStop
+
+        await guard.quota(self.db, self.tenant_id, update, pending)
 
     # 拦截日志中消息摘要的最大长度，避免超长内容占用过多存储。
     _LOG_SUMMARY_MAX_LEN = 200

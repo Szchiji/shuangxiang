@@ -182,6 +182,18 @@ class Database:
                     auto_banned      INTEGER DEFAULT 0,
                     created_at       TEXT DEFAULT (datetime('now'))
                 );
+                CREATE TABLE IF NOT EXISTS guard_users (
+                    tenant_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                    verified INTEGER DEFAULT 0, trusted INTEGER DEFAULT 0,
+                    restricted_until INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0,
+                    challenge TEXT DEFAULT '', expires INTEGER DEFAULT 0,
+                    quota TEXT DEFAULT '[]', reason TEXT DEFAULT '', score INTEGER DEFAULT 0,
+                    updated INTEGER DEFAULT 0, PRIMARY KEY (tenant_id, user_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_guard_recent ON guard_users(tenant_id, updated DESC);
+                CREATE TABLE IF NOT EXISTS guard_daily (
+                    tenant_id INTEGER PRIMARY KEY, day TEXT NOT NULL, events INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS scheduled_messages (
                     id               INTEGER PRIMARY KEY AUTOINCREMENT,
                     tenant_id        INTEGER NOT NULL,
@@ -529,15 +541,19 @@ class Database:
     def deactivate_tenant(self, tid):
         with self._conn() as c:
             c.execute("UPDATE tenants SET is_active=0 WHERE id=?", (tid,))
+        from core.guard_signals import clear
+        clear(tid)
 
     def delete_tenant(self, tid):
         with self._conn() as c:
             for tbl in ("tenants", "tenant_settings", "tenant_users", "message_map",
                         "topic_map", "auto_replies", "filters", "tenant_kv",
                         "banned_bots", "intercept_logs", "scheduled_messages",
-                        "quick_replies", "tenant_staff", "audit_logs"):
+                        "quick_replies", "tenant_staff", "audit_logs", "guard_users", "guard_daily"):
                 col = "id" if tbl == "tenants" else "tenant_id"
                 c.execute(f"DELETE FROM {tbl} WHERE {col}=?", (tid,))
+        from core.guard_signals import clear
+        clear(tid)
 
     def set_tenant_health(self, tid, *, last_error: str = "", clear_error: bool = False):
         """记录租户健康状态（启动失败 / Token 失效等）。"""

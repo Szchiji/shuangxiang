@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl
 import aiohttp as _aiohttp
 from aiohttp import web
 
+from core import guard_store
 from core.database import Database
 from modules.auto_reply_module import (
     _FLOOD_MAX_MSGS_DEFAULT,
@@ -345,6 +346,33 @@ def _platform_auth(request: web.Request):
 
 
 # ── API handlers ──────────────────────────────────────────────────────────────
+
+async def _guard(request: web.Request):
+    edit = request.method == 'POST'
+    tid = _auth(request, min_role='admin' if edit else 'support')['id']
+    db = Database()
+    if edit:
+        try:
+            body = await request.json()
+        except (ValueError, TypeError):
+            return web.json_response({'error': '无效的 JSON'}, status=400)
+        try:
+            if not isinstance(body, dict):
+                raise ValueError('请求内容必须是对象')
+            if request.path.endswith('/user'):
+                uid, action = body.get('user_id'), body.get('action')
+                guard_store.manage(db, tid, uid, action)
+                detail = f'{action}: {uid}'
+            else:
+                from core.guard_signals import clear
+                cfg = guard_store.configure(db, tid, body)
+                clear(tid)
+                detail = f"{cfg['mode']}, action={cfg['action']}, network={cfg['network']}"
+            db.add_audit_log(tid, 'guard', actor_id=request['auth_user_id'], detail=detail)
+        except ValueError as exc:
+            return web.json_response({'error': str(exc)}, status=400)
+    return web.json_response(guard_store.dashboard(db, tid, request['auth_role'] != 'support'))
+
 
 async def _get_settings(request: web.Request):
     tenant = _auth(request, min_role="support")
@@ -1517,6 +1545,9 @@ def create_app(*, platform_token: str | None = None,
         app.router.add_static("/static", _WEBAPP_DIR)
 
     # REST API endpoints
+    app.router.add_get('/api/{tenant_id}/guard', _guard)
+    app.router.add_post('/api/{tenant_id}/guard', _guard)
+    app.router.add_post('/api/{tenant_id}/guard/user', _guard)
     app.router.add_get(
         "/api/{tenant_id}/settings",           _get_settings)
     app.router.add_post(

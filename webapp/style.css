@@ -958,6 +958,34 @@ body.sidebar-open {
   border-radius: var(--radius); font-size: 14px; text-align: center;
 }
 
+/* ── Guard center: scoped styles keep the existing panel unchanged ─── */
+.guard-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 12px 0 14px; }
+.guard-stats > div { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 8px; text-align: center; }
+.guard-stats strong { display: block; font-size: 24px; color: var(--primary); overflow-wrap: anywhere; }
+.guard-stats span { font-size: 12px; color: var(--hint); }
+.guard-heading { font-size: 14px; margin: 16px 0 10px; }
+.guard-checks, .guard-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; }
+.guard-check { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px 0; cursor: pointer; overflow-wrap: anywhere; }
+.guard-check input { width: 20px; height: 20px; flex-shrink: 0; accent-color: var(--primary); }
+.guard-details { border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); padding: 8px 0; margin: 12px 0; }
+.guard-details summary { cursor: pointer; min-height: 44px; padding: 10px 0; font-weight: 600; }
+.guard-user-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.guard-user-actions button { flex: 1 1 120px; }
+.guard-user { border-top: 1px solid var(--border); padding: 12px 0; display: flex; gap: 12px; align-items: center; }
+.guard-user-info { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+#tab-guard button { min-height: 44px; }
+#tab-guard :disabled { cursor: not-allowed; opacity: .6; }
+#tab-guard :focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+#tab-guard .field-label input, #tab-guard .field-label select { min-height: 44px; }
+@media (max-width: 720px) {
+  .guard-checks, .guard-fields { grid-template-columns: 1fr; }
+  .guard-user { flex-direction: column; align-items: stretch; }
+  #tab-guard .field-label input, #tab-guard .field-label select { font-size: 16px; }
+}
+@media (max-width: 400px) {
+  .guard-stats { grid-template-columns: 1fr; }
+}
+
 /* ── Responsive: phone keeps docked rail (matches Mini App screenshot) ─ */
 @media (max-width: 720px) {
   :root {

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>机器人管理后台</title>
   <script>(function(){var t=localStorage.getItem('bh_theme')||'light';document.documentElement.setAttribute('data-theme',t);})();</script>
-  <link rel="stylesheet" href="/static/style.css?v=20260909">
+  <link rel="stylesheet" href="/static/style.css?v=20261221-guard">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
@@ -65,6 +65,9 @@
               <span class="nav-group-chevron">▾</span>
             </button>
             <div class="nav-group-items">
+              <button type="button" class="nav-item" data-tab="guard" title="防广告中心">
+                <span class="nav-icon">🛡</span><span class="nav-label">防广告</span>
+              </button>
               <button type="button" class="nav-item" data-tab="filters" title="过滤词">
                 <span class="nav-icon">🚫</span><span class="nav-label">过滤</span>
               </button>
@@ -282,6 +285,70 @@
               <button id="ar-cancel" class="btn-ghost" style="display:none">取消</button>
             </div>
             <div id="ar-msg" class="msg"></div>
+          </div>
+        </section>
+
+        <!-- Guard: embedded tenant administration, independent of basic settings -->
+        <section id="tab-guard" class="tab">
+          <div class="card page-hero">
+            <h3 class="page-hero-title">🛡 防广告中心</h3>
+            <p class="page-hero-desc">先选防护预设，再按需要调整。修改后点击保存生效。</p>
+            <div class="page-hero-actions"><button type="button" id="guard-refresh" class="btn-sm-action btn-sm-add">刷新</button></div>
+          </div>
+          <div id="guard-msg" class="msg" role="status" aria-live="polite"></div>
+          <p id="guard-permission" class="hint-text">加载后可查看权限与配置。</p>
+          <div class="guard-stats" aria-label="防护统计">
+            <div><strong id="guard-stat-today">—</strong><span>今日记录（UTC）</span></div>
+            <div><strong id="guard-stat-restricted">—</strong><span>当前限制</span></div>
+            <div><strong id="guard-stat-trusted">—</strong><span>信任用户</span></div>
+          </div>
+          <div class="card">
+            <h3 class="card-title">防护配置</h3>
+            <label class="field-label">防护模式
+              <select id="guard-mode" disabled>
+                <option value="off">关闭</option><option value="light">轻度</option><option value="standard">标准</option><option value="strict">严格</option><option value="custom">自定义</option>
+              </select>
+            </label>
+            <p id="guard-mode-hint" class="hint-text"></p>
+            <p class="hint-text">防刷屏、第三方机器人、过滤词、强制订阅仍在原页面独立配置；关闭本中心不会改变这些旧基础设置。</p>
+            <h4 class="guard-heading">人机验证与信任</h4>
+            <div id="guard-verification" class="guard-checks"></div>
+            <p class="hint-text">验证前的消息不会转发，答对后需重发。已信任用户免本中心检查，仍受原有基础设置约束。自动回复不会授予信任。</p>
+            <div class="guard-fields">
+              <label class="field-label">验证时限（30–300 秒）<input type="number" id="guard-verify_seconds" min="30" max="300" step="1" inputmode="numeric" disabled></label>
+              <label class="field-label">验证尝试（1–5 次）<input type="number" id="guard-attempts" min="1" max="5" step="1" inputmode="numeric" disabled></label>
+              <label class="field-label">限制时长（1–1440 分钟）<input type="number" id="guard-cooldown" min="1" max="1440" step="1" inputmode="numeric" disabled></label>
+              <label class="field-label">每小时首次联系额度（0–20，0 不限）<input type="number" id="guard-limit" min="0" max="20" step="1" inputmode="numeric" disabled></label>
+            </div>
+            <details class="guard-details" open>
+              <summary>内容风险规则</summary>
+              <div id="guard-rules" class="guard-checks"></div>
+              <div class="guard-fields">
+                <label class="field-label">检测窗口（60–3600 秒）<input type="number" id="guard-window" min="60" max="3600" step="1" inputmode="numeric" disabled></label>
+                <label class="field-label">触发阈值（2–20）<input type="number" id="guard-threshold" min="2" max="20" step="1" inputmode="numeric" disabled></label>
+              </div>
+              <label class="field-label">内容风险处理
+                <select id="guard-action" disabled><option value="block">拦截并提示</option><option value="silent">静默拦截</option><option value="log">仅记录内容风险</option><option value="restrict">临时限制高风险用户</option></select>
+              </label>
+              <p class="hint-text">仅记录会放行风险内容和超额消息，但不免除验证。二维码扫描针对普通照片；无法检查的图片也按风险处理。检测重复内容按不同账号计数。</p>
+            </details>
+            <h4 class="guard-heading">自愿联防</h4>
+            <label class="guard-check"><input type="checkbox" id="guard-network" disabled><span>加入本租户自愿联防（默认关闭）</span></label>
+            <p class="hint-text">同一账号向至少 3 台参与联防的克隆投递相同内容特征时触发。仅比较临时摘要，不共享聊天原文。保存关闭模式将退出联防。</p>
+            <button type="button" id="guard-save" class="btn-primary" disabled>保存防护配置</button>
+          </div>
+          <div class="card">
+            <h3 class="card-title">用户防护管理</h3>
+            <p class="hint-text">人工信任：标记为信任；重置：撤销信任与验证；解除限制与额度：清除当前限制和额度占用。</p>
+            <label class="field-label">Telegram 用户 ID<input type="text" id="guard-user-id" inputmode="numeric" autocomplete="off" placeholder="输入正整数用户 ID" disabled></label>
+            <div class="guard-user-actions">
+              <button type="button" id="guard-user-trust" class="btn-ghost" disabled>人工信任</button>
+              <button type="button" id="guard-user-reset" class="btn-ghost" disabled>重置</button>
+              <button type="button" id="guard-user-release" class="btn-ghost" disabled>解除限制与额度</button>
+            </div>
+            <div id="guard-user-msg" class="msg" role="status" aria-live="polite"></div>
+            <h4 class="guard-heading">最近用户（最多 50 项）</h4>
+            <div id="guard-users"><p class="empty-state">等待加载…</p></div>
           </div>
         </section>
 
@@ -703,7 +770,7 @@
         <section id="tab-logs" class="tab">
           <div class="card page-hero">
             <h3 class="page-hero-title">📋 拦截日志</h3>
-            <p class="page-hero-desc">记录被过滤词 / 防刷屏 / 第三方机器人等策略拦截的消息，便于调整词库。</p>
+            <p class="page-hero-desc">查看防广告、过滤词、防刷屏等策略记录；防广告的中文详情显示在规则中。</p>
             <div class="page-hero-actions">
               <button type="button" id="logs-refresh" class="btn-sm-action btn-sm-add">🔄 刷新</button>
             </div>
@@ -712,6 +779,7 @@
             <label class="field-label">拦截原因
               <select id="logs-reason">
                 <option value="">全部原因</option>
+                <option value="guard">防广告</option>
                 <option value="filter">过滤词</option>
                 <option value="antiflood">防刷屏</option>
                 <option value="alphabet_latin">英文拦截</option>
@@ -729,6 +797,6 @@
 
     <div id="error-msg" style="display:none" class="error-box"></div>
   </div>
-  <script src="/static/app.js?v=20261221"></script>
+  <script src="/static/app.js?v=20261221-guard"></script>
 </body>
 </html>

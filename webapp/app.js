@@ -371,6 +371,7 @@ function initTabs() {
       if (btn.dataset.tab === 'auto-reply')    loadAutoReplies();
       if (btn.dataset.tab === 'filters')       loadFilters();
       if (btn.dataset.tab === 'force-sub')     loadForceSub();
+      if (btn.dataset.tab === 'guard')         loadGuard();
       if (btn.dataset.tab === 'logs')          loadInterceptLogs();
       if (btn.dataset.tab === 'scheduled')     loadScheduledMessages();
       if (btn.dataset.tab === 'broadcast')     loadBroadcastEstimate();
@@ -734,6 +735,229 @@ document.getElementById('save-away-settings')?.addEventListener('click', async (
     away_msg: document.getElementById('away-msg').value,
   }, 'away-msg-status', '✅ 离开设置已保存');
 });
+
+// ── Guard ─────────────────────────────────────────────────────────────────────
+
+const _guardBools = {
+  captcha: '首次联系人机验证', trust_reply: '管理员回复后信任',
+  block_link: '拦截链接', block_contact: '拦截联系方式', block_forward: '拦截转发',
+  block_photo: '拦截图片', block_video: '拦截视频', block_file: '拦截文件',
+  block_via: '拦截经第三方机器人发送', duplicate: '检测重复内容', scan_qr: '扫描二维码',
+  network: '自愿联防',
+};
+const _guardNumbers = {
+  verify_seconds: [30, 300, '验证时限'], attempts: [1, 5, '验证尝试'],
+  cooldown: [1, 1440, '限制时长'], limit: [0, 20, '首次联系额度'],
+  window: [60, 3600, '检测窗口'], threshold: [2, 20, '触发阈值'],
+};
+const _guardActions = { block: '拦截并提示', silent: '静默拦截', log: '仅记录内容风险', restrict: '临时限制高风险用户' };
+let _guardData = null;
+let _guardBusy = false;
+let _guardDirty = false;
+let _guardBound = false;
+
+function guardMessage(id, text, failed = false) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.className = failed ? 'msg fail' : 'msg';
+}
+
+function guardControls() {
+  return ['mode', 'action', ...Object.keys(_guardBools), ...Object.keys(_guardNumbers)]
+    .map(key => document.getElementById('guard-' + key)).filter(Boolean);
+}
+
+function updateGuardAccess() {
+  const locked = _guardBusy || _guardData?.can_edit !== true;
+  guardControls().forEach(el => { el.disabled = locked; });
+  ['guard-save', 'guard-user-id', 'guard-user-trust', 'guard-user-reset', 'guard-user-release'].forEach(id => {
+    document.getElementById(id).disabled = locked;
+  });
+  document.getElementById('guard-refresh').disabled = _guardBusy;
+  document.getElementById('guard-permission').textContent = !_guardData ? '尚未加载配置，暂不可操作。'
+    : _guardData.can_edit === true ? '可编辑 · ' + (_guardDirty ? '有未保存修改' : '已与服务器同步')
+      : '只读权限：可查看配置与用户，不能修改。';
+}
+
+function guardModeHint() {
+  const mode = document.getElementById('guard-mode').value;
+  document.getElementById('guard-mode-hint').textContent = mode === 'off'
+    ? '防广告已选关闭；保存后生效。旧基础设置仍独立运行。'
+    : mode === 'custom' ? '自定义规则；保存后生效。' : '使用服务端预设；调整规则将切为自定义，保存后生效。';
+}
+
+function writeGuardConfig(config) {
+  document.getElementById('guard-mode').value = config.mode;
+  document.getElementById('guard-action').value = config.action;
+  Object.keys(_guardBools).forEach(key => { document.getElementById('guard-' + key).checked = !!config[key]; });
+  Object.keys(_guardNumbers).forEach(key => { document.getElementById('guard-' + key).value = config[key] ?? ''; });
+  guardModeHint();
+}
+
+function readGuardConfig() {
+  const config = { ..._guardData.config, mode: document.getElementById('guard-mode').value,
+    action: document.getElementById('guard-action').value };
+  if (!['off', 'light', 'standard', 'strict', 'custom'].includes(config.mode)) throw new Error('请选择有效防护模式');
+  if (!Object.hasOwn(_guardActions, config.action)) throw new Error('请选择有效处理方式');
+  Object.keys(_guardBools).forEach(key => { config[key] = document.getElementById('guard-' + key).checked; });
+  Object.entries(_guardNumbers).forEach(([key, [min, max, label]]) => {
+    const input = document.getElementById('guard-' + key);
+    const raw = String(input.value).trim();
+    const value = Number(raw);
+    if (!raw || !Number.isInteger(value) || value < min || value > max) {
+      input.focus();
+      throw new Error(`${label}须为 ${min}–${max} 的整数`);
+    }
+    config[key] = value;
+  });
+  return config;
+}
+
+function renderGuardUsers() {
+  const list = document.getElementById('guard-users');
+  list.innerHTML = '';
+  const users = Array.isArray(_guardData.users) ? _guardData.users.slice(0, 50) : [];
+  if (!users.length) { list.innerHTML = '<p class="empty-state">暂无用户防护记录；也可在上方输入 ID 操作。</p>'; return; }
+  users.forEach(user => {
+    const row = document.createElement('div');
+    row.className = 'guard-user';
+    const until = Number(user.restricted_until);
+    const restricted = Number.isFinite(until) && until > Date.now() / 1000;
+    const status = [user.trusted ? '已信任' : '未信任', user.verified ? '已验证' : '未验证',
+      restricted ? '限制至 ' + new Date(until * 1000).toLocaleString('zh-CN') : '未限制'];
+    const info = document.createElement('div');
+    info.className = 'guard-user-info';
+    info.innerHTML = `<strong>ID: ${esc(String(user.user_id))}</strong><div>${esc(status.join(' · '))}</div>
+      <div>风险分：${esc(String(user.score ?? '—'))} · 原因：${esc(user.reason || '—')}</div>`;
+    const pick = document.createElement('button');
+    pick.type = 'button';
+    pick.className = 'btn-ghost';
+    pick.textContent = '选择此用户';
+    pick.disabled = _guardBusy || _guardData.can_edit !== true;
+    pick.addEventListener('click', () => {
+      if (_guardBusy || _guardData.can_edit !== true) return;
+      document.getElementById('guard-user-id').value = String(user.user_id);
+      document.getElementById('guard-user-id').focus();
+    });
+    row.append(info, pick);
+    list.appendChild(row);
+  });
+}
+
+function acceptGuardData(data, preserveDraft = false) {
+  if (!data || data.error || !data.config || !['off', 'light', 'standard', 'strict', 'custom'].includes(data.config.mode)) {
+    throw new Error(data?.error || '防护响应格式错误，请刷新重试');
+  }
+  _guardData = data;
+  if (!preserveDraft) { writeGuardConfig(data.config); _guardDirty = false; }
+  ['today', 'restricted', 'trusted'].forEach(key => {
+    document.getElementById('guard-stat-' + key).textContent = String(data.stats?.[key] ?? '—');
+  });
+}
+
+async function loadGuard() {
+  if (_guardBusy) return;
+  if (_guardDirty && !window.confirm('刷新将丢弃未保存的防护配置，继续吗？')) return;
+  _guardBusy = true;
+  updateGuardAccess();
+  guardMessage('guard-msg', '正在加载防护配置…');
+  try {
+    acceptGuardData(await api('GET', '/guard'));
+    guardMessage('guard-msg', '已加载防护配置');
+  } catch (err) { guardMessage('guard-msg', '加载失败：' + err.message, true); }
+  finally { _guardBusy = false; updateGuardAccess(); if (_guardData) renderGuardUsers(); }
+}
+
+async function saveGuard() {
+  if (_guardBusy || _guardData?.can_edit !== true) return;
+  let config;
+  try { config = readGuardConfig(); }
+  catch (err) { guardMessage('guard-msg', err.message, true); return; }
+  _guardBusy = true;
+  updateGuardAccess();
+  renderGuardUsers();
+  guardMessage('guard-msg', '保存中…');
+  try {
+    acceptGuardData(await api('POST', '/guard', config));
+    guardMessage('guard-msg', '防护配置已保存');
+  } catch (err) { guardMessage('guard-msg', '保存失败：' + err.message, true); }
+  finally { _guardBusy = false; updateGuardAccess(); renderGuardUsers(); }
+}
+
+async function guardUserAction(action) {
+  if (_guardBusy || _guardData?.can_edit !== true || !['trust', 'reset', 'release'].includes(action)) return;
+  const raw = document.getElementById('guard-user-id').value.trim();
+  const userId = Number(raw);
+  if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(userId)) {
+    guardMessage('guard-user-msg', '请输入有效的正整数用户 ID', true);
+    return;
+  }
+  const labels = { trust: '人工信任', reset: '重置（撤销信任与验证）', release: '解除限制与额度' };
+  if (!window.confirm(`对用户 ${raw} 执行${labels[action]}？`)) return;
+  _guardBusy = true;
+  updateGuardAccess();
+  renderGuardUsers();
+  guardMessage('guard-user-msg', '处理中…');
+  try {
+    // User operations return a full snapshot, but must not discard a settings draft.
+    acceptGuardData(await api('POST', '/guard/user', { user_id: userId, action }), _guardDirty);
+    guardMessage('guard-user-msg', `用户 ${raw} 已${labels[action]}`);
+  } catch (err) { guardMessage('guard-user-msg', '操作失败：' + err.message, true); }
+  finally { _guardBusy = false; updateGuardAccess(); renderGuardUsers(); }
+}
+
+function bindGuardUi() {
+  if (_guardBound) return;
+  _guardBound = true;
+  Object.entries(_guardBools).forEach(([key, label]) => {
+    if (key === 'network') return;
+    const wrapper = document.createElement('label');
+    wrapper.className = 'guard-check';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.id = 'guard-' + key;
+    input.disabled = true;
+    const text = document.createElement('span');
+    text.textContent = label;
+    wrapper.append(input, text);
+    document.getElementById(['captcha', 'trust_reply'].includes(key) ? 'guard-verification' : 'guard-rules').appendChild(wrapper);
+  });
+  guardControls().forEach(input => {
+    input.addEventListener('change', () => {
+      if (_guardBusy || _guardData?.can_edit !== true) return;
+      if (input.id === 'guard-mode' && input.value !== 'custom') {
+        const preset = _guardData.presets?.[input.value];
+        if (!preset) {
+          input.value = 'custom';
+          guardMessage('guard-msg', '服务端未提供此预设，请刷新后重试。当前规则未变。', true);
+        } else {
+          const network = document.getElementById('guard-network').checked;
+          writeGuardConfig({ ...preset, mode: input.value, network });
+          guardMessage('guard-msg', '已应用服务端预设，请保存生效');
+        }
+      } else if (input.id !== 'guard-network') document.getElementById('guard-mode').value = 'custom';
+      _guardDirty = true;
+      guardModeHint();
+      updateGuardAccess();
+    });
+    if (Object.keys(_guardNumbers).some(key => input.id === 'guard-' + key)) {
+      input.addEventListener('input', () => {
+        if (_guardBusy || _guardData?.can_edit !== true) return;
+        document.getElementById('guard-mode').value = 'custom';
+        _guardDirty = true;
+        guardModeHint();
+        updateGuardAccess();
+      });
+    }
+  });
+  document.getElementById('guard-refresh')?.addEventListener('click', loadGuard);
+  document.getElementById('guard-save')?.addEventListener('click', saveGuard);
+  ['trust', 'reset', 'release'].forEach(action => {
+    document.getElementById('guard-user-' + action)?.addEventListener('click', () => guardUserAction(action));
+  });
+}
+
+bindGuardUi();
 
 // ── Auto Replies ──────────────────────────────────────────────────────────────
 
@@ -1686,6 +1910,7 @@ document.getElementById('users-search')?.addEventListener('input', () => {
 // ── Intercept Logs ────────────────────────────────────────────────────────────
 
 const _logReasonLabels = {
+  guard:          '🛡 防广告',
   antiflood:       '🛡 防刷屏',
   alphabet_latin:  '🔤 英文拦截',
   filter:          '🚫 过滤词',
@@ -1714,8 +1939,8 @@ function renderInterceptLogs(rows) {
       : '';
     div.innerHTML = `
       <div class="ban-info">
-        <div class="ban-name">${reasonLabel} · 👤 ${esc(who)}</div>
-        <small>${ruleText}${viaBotText}${formatDateTime(r.created_at)}</small>
+        <div class="ban-name">${esc(reasonLabel)} · 👤 ${esc(who)}</div>
+        <small>${ruleText}${viaBotText}${esc(formatDateTime(r.created_at))}</small>
         <div>${esc(summarizeText(r.message_summary))}</div>
         ${banText}
       </div>
