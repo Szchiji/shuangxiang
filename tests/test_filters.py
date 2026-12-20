@@ -549,4 +549,4 @@ def test_cleanup_flood_removes_expired_album_cache(db):
     assert 9 not in mod._flood
     assert 7 not in mod._flood_group_cache
     assert 9 not in mod._flood_group_cache
-    assert mod._flood_group_cache[8] == ("recent", False, 104.0)
+    assert mod._flood_group_cache[8] == {"recent": (False, 104.0)}

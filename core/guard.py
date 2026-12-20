@@ -26,7 +26,11 @@ _RISK = {
 def _event(db, tid, uid, reason, score=0, **changes):
     store.save(db, tid, uid, event=True, reason=reason, score=score, **changes)
     # 防护日志不需要复制任何消息、二维码内容或平台内其他租户的信息。
-    db.add_intercept_log(tid, 'guard', user_id=uid, rule=reason)
+    try:
+        db.add_intercept_log(tid, 'guard', user_id=uid, rule=reason)
+    except Exception:
+        # 附加日志失败不能打断已保存的验证题目或消息处置。
+        logger.exception('写入防护日志失败')
 
 
 async def _stop(msg, text=''):

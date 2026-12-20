@@ -26,6 +26,8 @@ import json
 import math
 import sys
 import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -41,6 +43,10 @@ WORKER_TIMEOUT = 4.0
 MEMORY_BYTES = 384 * 1024 * 1024
 _SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT)
 _UNKNOWN = (False, "")
+_QR_TTL = 600
+_QR_MAX = 1024
+_POSITIVE = OrderedDict()
+_CACHE_LOCK = threading.Lock()
 
 
 def _select_photo(msg):
@@ -159,14 +165,38 @@ async def inspect_photo(bot, msg) -> tuple[bool, str]:
     Cancellation is propagated after child cleanup. A detected QR may also have
     an empty fingerprint if its image is too simple to fingerprint safely.
     """
+    try:
+        photo = _select_photo(msg)
+        if photo is None:
+            return _UNKNOWN
+        bot_id = getattr(bot, 'id', None)
+        unique_id = getattr(photo, 'file_unique_id', None)
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        return _UNKNOWN
+    if unique_id is not None and not isinstance(unique_id, str):
+        return _UNKNOWN
+    # Only confirmed positives may short-circuit work. Never reuse a permission
+    # decision, failed download, negative scan, image bytes or decoded payload.
+    key = (bot_id, unique_id) if type(bot_id) is int and bot_id > 0 and unique_id else None
+    if key:
+        with _CACHE_LOCK:
+            now = time.monotonic()
+            while _POSITIVE and now - next(iter(_POSITIVE.values()))[0] >= _QR_TTL:
+                _POSITIVE.popitem(last=False)
+            if key in _POSITIVE:
+                return _POSITIVE[key][1]
     if not _SLOTS.acquire(blocking=False):
         return _UNKNOWN
     try:
         async with asyncio.timeout(TOTAL_TIMEOUT):
-            photo = _select_photo(msg)
-            if photo is None:
-                return _UNKNOWN
-            return await _run_worker(await _download(bot, photo))
+            result = await _run_worker(await _download(bot, photo))
+            if result[0] and key:
+                with _CACHE_LOCK:
+                    _POSITIVE[key] = (time.monotonic(), result)
+                    _POSITIVE.move_to_end(key)
+                    while len(_POSITIVE) > _QR_MAX:
+                        _POSITIVE.popitem(last=False)
+            return result
     except Exception:
         # Do not log exception strings: Telegram file URLs contain bot tokens.
         return _UNKNOWN

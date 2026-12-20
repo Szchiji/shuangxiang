@@ -140,7 +140,9 @@ async def test_main_cleans_resources_on_startup_failure(monkeypatch, failure_sta
     monkeypatch.setattr(main_module, "setup_logging", lambda: None)
     monkeypatch.setattr(main_module, "load_config", lambda path: {
         "db_path": ":memory:", "bot": {}, "webapp": {"enabled": True}})
-    monkeypatch.setattr(main_module, "Database", lambda **kwargs: None)
+    closed = []
+    monkeypatch.setattr(main_module, "Database", lambda **kwargs: SimpleNamespace(
+        close=lambda: closed.append(True)))
     monkeypatch.setattr(main_module, "ModularBot", lambda config: SimpleNamespace(app=app))
     monkeypatch.setattr(main_module, "TenantManager", lambda config: tm)
     monkeypatch.setattr(main_module, "_clear_platform_commands", AsyncMock())
@@ -155,6 +157,7 @@ async def test_main_cleans_resources_on_startup_failure(monkeypatch, failure_sta
         await main_module.main()
 
     runner.cleanup.assert_awaited_once()
+    assert closed == [True]
     if failure_stage != "initialize":
         tm.stop_all.assert_awaited_once()
         app.stop.assert_awaited_once()

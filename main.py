@@ -44,20 +44,16 @@ async def main():
     config = load_config("config.yaml")
 
     # 2. 初始化数据库
-    Database(db_path=config["db_path"])
+    db = Database(db_path=config["db_path"])
 
-    # 3. 平台主机器人（机器人工厂）
-    bot = ModularBot(config=config)
-
-    # 4. 多租户管理器（运行所有用户创建的机器人）
-    tm = TenantManager(config)
-    bot.app.bot_data["tenant_manager"] = tm
-
-    logger.info("数据库路径：%s", config["db_path"])
-
-    # 5. 启动平台主机器人 + 所有已有租户机器人
     webapp_runner = None
     try:
+        # 构造平台与租户管理器时也可能失败，数据库仍须释放。
+        bot = ModularBot(config=config)
+        tm = TenantManager(config)
+        bot.app.bot_data["tenant_manager"] = tm
+        logger.info("数据库路径：%s", config["db_path"])
+
         # 可选：启动 Web 管理后台
         webapp_cfg = config.get("webapp", {})
         if (webapp_cfg.get("enabled")
@@ -97,14 +93,17 @@ async def main():
             "或 config.yaml 中的 bot.token 是否正确、是否已被 BotFather 撤销。")
         raise SystemExit(1)
     finally:
-        if webapp_runner is not None:
-            await webapp_runner.cleanup()
+        try:
+            if webapp_runner is not None:
+                await webapp_runner.cleanup()
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         pass
     except Exception as exc:
         # 确保未捕获的启动异常通过 logger 输出（规避 stderr 缓冲导致日志截断）

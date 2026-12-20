@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>机器人管理后台</title>
   <script>(function(){var t=localStorage.getItem('bh_theme')||'light';document.documentElement.setAttribute('data-theme',t);})();</script>
-  <link rel="stylesheet" href="/static/style.css?v=20261221-guard">
+  <link rel="stylesheet" href="/static/style.css?v=20261221-drawer">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
@@ -14,17 +14,15 @@
 
     <div id="main" style="display:none">
       <!-- ── Sidebar ─────────────────────────────────────────────────── -->
-      <aside id="sidebar" class="sidebar">
+      <aside id="sidebar" class="sidebar" role="dialog" aria-modal="true" aria-label="后台导航" aria-hidden="true" hidden inert>
         <div class="sidebar-header">
           <span id="bot-name" class="sidebar-title">🤖 后台</span>
           <div class="sidebar-header-actions">
             <button type="button" id="theme-toggle" class="sidebar-toggle-btn" aria-label="切换主题" title="切换深浅色主题">&#9788;</button>
-            <!-- Desktop only: collapse to icon rail. On mobile this duplicates the close (✕) action. -->
-            <button type="button" id="sidebar-toggle" class="sidebar-toggle-btn sidebar-toggle-collapse" aria-label="收起侧栏" title="收起/展开">&#9776;</button>
             <button type="button" id="sidebar-hide" class="sidebar-toggle-btn" aria-label="关闭侧栏" title="关闭侧栏">✕</button>
           </div>
         </div>
-        <nav class="sidebar-nav">
+        <nav class="sidebar-nav" aria-label="后台页面">
           <div class="nav-group" data-group="overview">
             <button type="button" class="nav-group-toggle" aria-expanded="true">
               <span class="nav-group-label">概况</span>
@@ -98,8 +96,11 @@
           </div>
         </nav>
       </aside>
-      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
-      <button type="button" id="sidebar-reopen" class="sidebar-reopen" aria-label="打开侧栏" title="打开侧栏" style="display:none" hidden>&#9776;</button>
+      <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true" hidden></div>
+      <header id="app-toolbar" class="app-toolbar">
+        <button type="button" id="sidebar-reopen" class="sidebar-reopen" aria-label="打开侧栏" title="打开侧栏" aria-controls="sidebar" aria-expanded="false"><span aria-hidden="true">&#9776;</span> 菜单</button>
+        <span id="current-page">基本设置</span>
+      </header>
 
       <!-- ── Main content ───────────────────────────────────────────── -->
       <main id="content">
@@ -234,6 +235,7 @@
           </div>
 
           <div class="card" id="ar-list-view">
+            <div id="ar-list-msg" class="msg fail" role="status" aria-live="polite"></div>
             <div id="ar-list"></div>
           </div>
 
@@ -797,6 +799,6 @@
 
     <div id="error-msg" style="display:none" class="error-box"></div>
   </div>
-  <script src="/static/app.js?v=20261221-guard"></script>
+  <script src="/static/app.js?v=20261221-drawer"></script>
 </body>
 </html>

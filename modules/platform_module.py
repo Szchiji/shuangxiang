@@ -205,6 +205,8 @@ class PlatformModule(BaseModule):
         return InlineKeyboardMarkup(rows)
 
     async def cmd_start(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        ctx.chat_data.pop("awaiting_token", None)
+        ctx.user_data.pop("pf_admin_flow", None)
         u = update.effective_user
         self.db.upsert_user(u.id, u.username or "", u.full_name)
         await update.message.reply_text(
@@ -220,6 +222,9 @@ class PlatformModule(BaseModule):
     async def on_callback(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         q = update.callback_query
         action = q.data.split(":", 1)[1]
+        if action in {"home", "create", "faq", "mybots", "newbot"}:
+            ctx.chat_data.pop("awaiting_token", None)
+            ctx.user_data.pop("pf_admin_flow", None)
         if action == "home":
             await q.answer()
             ctx.chat_data["awaiting_token"] = False
@@ -297,7 +302,7 @@ class PlatformModule(BaseModule):
             err = f" · {r['last_error']}" if r["last_error"] else ""
             lines.append(
                 f"{flag} #{r['id']} @{html.escape(str(uname))} "
-                f"用户{r['user_count'] or 0}{html.escape(err)[:60]}")
+                f"用户{r['user_count'] or 0}{html.escape(err[:60])}")
         body = "\n".join(lines) if lines else "暂无租户。"
         return (
             ui.section("租户健康", emoji="🏥", html=True) + "\n\n"
@@ -311,6 +316,8 @@ class PlatformModule(BaseModule):
         if not self._is_super_admin(q.from_user.id):
             await q.answer("仅平台超级管理员可用。", show_alert=True)
             return
+        ctx.chat_data.pop("awaiting_token", None)
+        ctx.user_data.pop("pf_admin_flow", None)
         if action == "admin":
             ctx.user_data.pop("pf_admin_flow", None)
             await q.answer()
@@ -459,6 +466,8 @@ class PlatformModule(BaseModule):
     # ── 创建机器人 ──────────────────────────────────────────
 
     async def cmd_newbot(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        ctx.chat_data.pop("awaiting_token", None)
+        ctx.user_data.pop("pf_admin_flow", None)
         u = update.effective_user
         self.db.upsert_user(u.id, u.username or "", u.full_name)
 
@@ -492,6 +501,9 @@ class PlatformModule(BaseModule):
             return
 
         tm = ctx.application.bot_data.get("tenant_manager")
+        if tm is None:
+            await update.message.reply_text("❌ 创建服务暂不可用，请稍后重试。")
+            return
         await update.message.reply_text("⏳ 正在校验 Token 并启动你的机器人...")
         try:
             me = await tm.validate_token(token)
@@ -507,7 +519,16 @@ class PlatformModule(BaseModule):
             token, u.id, bot_id=me.id,
             bot_username=me.username or "", bot_name=me.full_name or "")
         tenant = self.db.get_tenant(tid)
-        ok = await tm.start_tenant(tenant)
+        try:
+            ok = await tm.start_tenant(tenant)
+        except Exception:
+            # 模块加载等非 Telegram 异常也可能中断启动；不保留虚假的活跃状态。
+            self.db.deactivate_tenant(tid)
+            try:
+                await tm.stop_tenant(tid)
+            except Exception:
+                pass  # 保留停用记录，仍可通过 /mybots 管理。
+            ok = False
         if ok:
             uname = me.username or ""
             bot_link = f"https://t.me/{uname}"
@@ -528,7 +549,7 @@ class PlatformModule(BaseModule):
         else:
             self.db.deactivate_tenant(tid)
             await update.message.reply_text(
-                "❌ 机器人启动失败，请稍后重试或更换 Token。",
+                "❌ 机器人启动失败，已停用。请在 /mybots 中删除该记录后重试，或更换 Token。",
                 reply_markup=InlineKeyboardMarkup([[_botfather_button()]]))
 
     # ── 我的机器人 ──────────────────────────────────────────
@@ -545,8 +566,7 @@ class PlatformModule(BaseModule):
 
     def _mybots_view(self, user_id: int):
         rows = self.db.get_user_tenants(user_id)
-        active = [r for r in rows if r["is_active"]]
-        if not active:
+        if not rows:
             return (
                 "你还没有机器人。点击下方按钮，几秒钟创建你的第一个机器人 👇",
                 InlineKeyboardMarkup([
@@ -555,12 +575,13 @@ class PlatformModule(BaseModule):
                 ]),
             )
         lines = [
-            f"{i}. @{html.escape(r['bot_username'] or '')}"
+            f"#{r['id']}. @{html.escape(r['bot_username'] or '')}"
             f"（{html.escape(r['bot_name'] or '')}）"
-            for i, r in enumerate(active, 1)
+            f"{' · 已停用' if not r['is_active'] else ''}"
+            for r in rows
         ]
         buttons = []
-        for r in active:
+        for r in rows:
             row = []
             if r["bot_username"]:
                 row.append(InlineKeyboardButton(
@@ -614,15 +635,22 @@ class PlatformModule(BaseModule):
         if not tenant or tenant["owner_user_id"] != q.from_user.id:
             await q.answer("未找到该机器人，或它不属于你。", show_alert=True)
             return
-        await q.answer("已删除")
+        await q.answer()
         label = self._tenant_label(tenant)
-        await self._delete_tenant(ctx, tid)
+        try:
+            await self._delete_tenant(ctx, tid)
+        except Exception:
+            await q.edit_message_text(
+                "❌ 删除失败，请稍后重试。", reply_markup=_back_keyboard())
+            return
         text, markup = self._mybots_view(q.from_user.id)
         await q.edit_message_text(
             f"✅ 已删除机器人 {html.escape(label)}。\n\n" + text,
             parse_mode="HTML", reply_markup=markup)
 
     async def cmd_mybots(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        ctx.chat_data.pop("awaiting_token", None)
+        ctx.user_data.pop("pf_admin_flow", None)
         text, markup = self._mybots_view(update.effective_user.id)
         await update.message.reply_text(
             text, parse_mode="HTML", reply_markup=markup)
@@ -637,5 +665,9 @@ class PlatformModule(BaseModule):
             await update.message.reply_text("⚠️ 未找到该机器人，或它不属于你。")
             return
         label = self._tenant_label(tenant)
-        await self._delete_tenant(ctx, tid)
+        try:
+            await self._delete_tenant(ctx, tid)
+        except Exception:
+            await update.message.reply_text("❌ 删除失败，请稍后重试。")
+            return
         await update.message.reply_text(f"✅ 已删除机器人 {label}。")

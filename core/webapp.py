@@ -435,11 +435,13 @@ async def _post_settings(request: web.Request):
         media_type = _clean_text(
             body.get(SK_WELCOME_MEDIA_TYPE,
                      db.get_setting(tid, SK_WELCOME_MEDIA_TYPE, "") or ""),
-            max_len=32) or ""
+            max_len=32)
         media_id = _clean_text(
             body.get(SK_WELCOME_MEDIA_ID,
                      db.get_setting(tid, SK_WELCOME_MEDIA_ID, "") or ""),
-            max_len=500) or ""
+            max_len=500)
+        if media_type is None or media_id is None:
+            return web.json_response({"error": "welcome media invalid"}, status=400)
         if media_type not in _VALID_MEDIA_TYPES:
             return web.json_response(
                 {"error": f"welcome_media_type must be one of "
@@ -523,14 +525,10 @@ async def _get_auto_replies(request: web.Request):
 
 def _parse_auto_reply_body(body: dict) -> dict:
     """Validate auto-reply payload. Raises ValueError on invalid input."""
-    keyword = str(body.get("keyword", "")).strip()
-    reply = str(body.get("reply", "")).strip()
-    if not keyword or not reply:
-        raise ValueError("keyword and reply required")
-    if len(keyword) > 200:
-        raise ValueError("keyword too long (max 200)")
-    if len(reply) > 4000:
-        raise ValueError("reply too long (max 4000)")
+    keyword = _clean_text(body.get("keyword", ""), max_len=200, allow_empty=False)
+    reply = _clean_text(body.get("reply", ""), max_len=4000, allow_empty=False)
+    if keyword is None or reply is None:
+        raise ValueError("keyword (max 200) and reply (max 4000) required")
     match_type = str(body.get("match_type", "contains"))
     if match_type not in _VALID_MATCH_TYPES:
         raise ValueError(f"match_type must be one of {sorted(_VALID_MATCH_TYPES)}")
@@ -541,8 +539,10 @@ def _parse_auto_reply_body(body: dict) -> dict:
             raise ValueError(f"invalid regex: {e}") from e
     buttons_json = _normalize_button_text(body.get("buttons_text", ""), max_len=2000)
     stop = 1 if body.get("stop") else 0
-    media_type = _clean_text(body.get("media_type", ""), max_len=32) or ""
-    media_id = _clean_text(body.get("media_id", ""), max_len=500) or ""
+    media_type = _clean_text(body.get("media_type", ""), max_len=32)
+    media_id = _clean_text(body.get("media_id", ""), max_len=500)
+    if media_type is None or media_id is None:
+        raise ValueError("media invalid")
     if media_type not in _VALID_MEDIA_TYPES:
         raise ValueError(
             f"media_type must be one of {sorted(t for t in _VALID_MEDIA_TYPES if t)} or empty")
@@ -709,29 +709,45 @@ def _parse_scheduled_message_body(body: dict):
 
     校验失败抛出 ``ValueError``。
     """
+    if not isinstance(body, dict):
+        raise ValueError("JSON object required")
     target_type = str(body.get("target_type", "group"))
     if target_type not in _VALID_TARGET_TYPES:
         raise ValueError(f"target_type must be one of {sorted(_VALID_TARGET_TYPES)}")
     target_chat_id = _normalize_chat(str(body.get("target_chat_id", "")))
     if target_chat_id is None:
         raise ValueError("target_chat_id required")
-    target_name = _clean_text(body.get("target_name", ""), max_len=200) or ""
+    target_name = _clean_text(body.get("target_name", ""), max_len=200)
+    if target_name is None:
+        raise ValueError("target_name invalid (max 200 chars)")
 
     msg_type = str(body.get("msg_type", "text"))
     if msg_type not in _VALID_SCHEDULED_MSG_TYPES:
         raise ValueError(f"msg_type must be one of {sorted(_VALID_SCHEDULED_MSG_TYPES)}")
-    content = _clean_text(body.get("content", ""), max_len=4000) or ""
-    media_id = _clean_text(body.get("media_id", ""), max_len=500) or ""
+    content = _clean_text(body.get("content", ""), max_len=4000)
+    media_id = _clean_text(body.get("media_id", ""), max_len=500)
+    if content is None or media_id is None:
+        raise ValueError("content or media_id invalid")
     if msg_type == "text" and not content:
         raise ValueError("content required for text messages")
     if msg_type in ("photo", "video", "document") and not media_id:
         raise ValueError("media_id required for photo/video/document messages")
 
-    remark = _clean_text(body.get("remark", ""), max_len=200) or ""
-    buttons_json = _normalize_button_text(body.get("buttons_text", ""), max_len=2000)
+    remark = _clean_text(body.get("remark", ""), max_len=200)
+    if remark is None:
+        raise ValueError("remark invalid (max 200 chars)")
+    if "buttons_text" in body:
+        buttons_json = _normalize_button_text(body["buttons_text"], max_len=2000)
+    else:
+        # Older exports store the keyboard as serialized JSON instead of text.
+        buttons_json = _normalize_button_payload(body.get("buttons", ""), max_len=2000)
 
     try:
         interval_minutes = int(body.get("interval_minutes", 60))
+        from datetime import datetime, timedelta, timezone
+        datetime.now(timezone.utc) + timedelta(minutes=interval_minutes)
+    except OverflowError:
+        raise ValueError("interval_minutes out of range") from None
     except (TypeError, ValueError):
         raise ValueError("interval_minutes must be an integer") from None
     if interval_minutes < 1:
@@ -785,7 +801,8 @@ async def _put_scheduled_message(request: web.Request):
         sid = int(request.match_info["sid"])
     except (ValueError, KeyError):
         return web.json_response({"error": "invalid id"}, status=400)
-    if Database().get_scheduled_message(tenant["id"], sid) is None:
+    existing = Database().get_scheduled_message(tenant["id"], sid)
+    if existing is None:
         return web.json_response({"error": "not found"}, status=404)
     try:
         body = await request.json()
@@ -795,6 +812,9 @@ async def _put_scheduled_message(request: web.Request):
         fields = _parse_scheduled_message_body(body)
     except ValueError as e:
         return web.json_response({"error": str(e)}, status=400)
+    # Saving content/remarks must not make a running schedule immediately due.
+    if fields["start_at"] == existing["start_at"]:
+        fields["next_run_at"] = existing["next_run_at"]
     Database().update_scheduled_message(tenant["id"], sid, **fields)
     return web.json_response({"ok": True})
 
@@ -815,6 +835,8 @@ async def _post_scheduled_messages_bulk_delete(request: web.Request):
         body = await request.json()
     except Exception:
         return web.json_response({"error": "invalid JSON"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "JSON object required"}, status=400)
     ids = body.get("ids", [])
     if not isinstance(ids, list):
         return web.json_response({"error": "ids must be a list"}, status=400)
@@ -838,6 +860,8 @@ async def _post_scheduled_message_toggle(request: web.Request):
         body = await request.json()
     except Exception:
         return web.json_response({"error": "invalid JSON"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "JSON object required"}, status=400)
     Database().set_scheduled_message_enabled(
         tenant["id"], sid, bool(body.get("enabled", True)))
     return web.json_response({"ok": True})
@@ -880,10 +904,13 @@ async def _post_scheduled_messages_import(request: web.Request):
             continue
         try:
             fields = _parse_scheduled_message_body(item)
+            enabled = item.get("enabled", True)
+            if not isinstance(enabled, (bool, int)) or enabled not in (0, 1):
+                raise ValueError("enabled must be a boolean or 0/1")
         except ValueError as e:
             errors.append(f"#{idx}: {e}")
             continue
-        db.add_scheduled_message(tenant["id"], **fields)
+        db.add_scheduled_message(tenant["id"], **fields, enabled=int(enabled))
         imported += 1
     return web.json_response({"ok": True, "imported": imported, "errors": errors})
 
@@ -966,6 +993,8 @@ async def _patch_user(request: web.Request):
         body = await request.json()
     except Exception:
         return web.json_response({"error": "invalid JSON"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "JSON object required"}, status=400)
     kwargs = {}
     for key in ("notes", "tags", "session_status", "ban_reason"):
         if key in body:
@@ -1069,44 +1098,65 @@ async def _do_broadcast(
         base_payload["disable_notification"] = True
 
     api_url = f"https://api.telegram.org/bot{token}/{api_method}"
-    sem = asyncio.Semaphore(20)
     success = 0
     failed = 0
     done = 0
-    lock = asyncio.Lock()
+    recipients = iter(user_ids)
+    status = "done"
+    error = None
 
-    async def _send(uid):
+    async def _worker(session):
         nonlocal success, failed, done
-        async with sem:
+        for uid in recipients:
             ok = False
             try:
-                async with _aiohttp.ClientSession() as session:
-                    async with session.post(
-                        api_url,
-                        json={**base_payload, "chat_id": uid},
-                        timeout=_aiohttp.ClientTimeout(total=10),
-                    ) as resp:
-                        data = await resp.json()
-                        ok = bool(data.get("ok"))
+                async with session.post(
+                    api_url,
+                    json={**base_payload, "chat_id": uid},
+                    timeout=_aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    data = await resp.json()
+                    ok = isinstance(data, dict) and data.get("ok") is True
             except Exception:
                 ok = False
-            async with lock:
-                done += 1
-                if ok:
-                    success += 1
-                else:
-                    failed += 1
-                if job is not None:
-                    job["done"] = done
-                    job["success"] = success
-                    job["failed"] = failed
-            return ok
+            # No await between counter updates: these are atomic on the event loop.
+            done += 1
+            if ok:
+                success += 1
+            else:
+                failed += 1
+            if job is not None:
+                job["done"] = done
+                job["success"] = success
+                job["failed"] = failed
 
     try:
-        await asyncio.gather(*(_send(uid) for uid in user_ids))
+        if user_ids:
+            async with _aiohttp.ClientSession() as session:
+                # Bound tasks as well as requests; do not enqueue one task per user.
+                workers = [asyncio.create_task(_worker(session))
+                           for _ in range(min(20, len(user_ids)))]
+                try:
+                    await asyncio.gather(*workers)
+                finally:
+                    for worker in workers:
+                        if not worker.done():
+                            worker.cancel()
+                    await asyncio.gather(*workers, return_exceptions=True)
+    except asyncio.CancelledError:
+        status = "cancelled"
+        error = "broadcast cancelled"
+        raise
+    except Exception:
+        status = "failed"
+        error = "broadcast failed"
+        # Do not log HTTP exception details, which may contain the bot token.
+        logger.error("Web broadcast job failed: %s", job_id)
     finally:
         if job is not None:
-            job["status"] = "done"
+            job["status"] = status
+            if error:
+                job["error"] = error
             job["done"] = done
             job["success"] = success
             job["failed"] = failed
@@ -1119,6 +1169,8 @@ async def _post_broadcast(request: web.Request):
         body = await request.json()
     except Exception:
         return web.json_response({"error": "invalid JSON"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "JSON object required"}, status=400)
     text = _clean_text(body.get("text", ""), max_len=4096)
     if text is None:
         return web.json_response({"error": "text too long (max 4096 chars)"}, status=400)
@@ -1126,6 +1178,8 @@ async def _post_broadcast(request: web.Request):
     photo = _clean_text(body.get("photo", ""), max_len=500)
     if photo is None:
         return web.json_response({"error": "photo url/file_id too long"}, status=400)
+    if photo and len(text) > 1024:
+        return web.json_response({"error": "photo caption too long (max 1024 chars)"}, status=400)
     if not text and not photo:
         return web.json_response({"error": "text or photo required"}, status=400)
     silent = bool(body.get("silent", False))
@@ -1163,17 +1217,29 @@ async def _post_broadcast(request: web.Request):
     # Bound memory: drop oldest finished jobs beyond a soft limit.
     if len(_broadcast_jobs) > 100:
         finished = sorted(
-            (j for j in _broadcast_jobs.values() if j.get("status") == "done"),
+            (j for j in _broadcast_jobs.values()
+             if j.get("status") in {"done", "failed", "cancelled"}),
             key=lambda j: j.get("finished_at") or j.get("created_at") or 0,
         )
         for old in finished[: max(0, len(_broadcast_jobs) - 80)]:
             _broadcast_jobs.pop(old["id"], None)
-    asyncio.create_task(_do_broadcast(
+    job = _broadcast_jobs[job_id]
+
+    def _finished(task):
+        job.pop("_task", None)
+        if task.cancelled():
+            job.update(status="cancelled", error="broadcast cancelled", finished_at=time.time())
+        elif task.exception() is not None:
+            job.update(status="failed", error="broadcast failed", finished_at=time.time())
+
+    task = asyncio.create_task(_do_broadcast(
         job_id, user_ids, tenant["token"], text,
         photo=photo or None,
         reply_markup=reply_markup,
         silent=silent,
     ))
+    job["_task"] = task  # Keep a strong reference until completion.
+    task.add_done_callback(_finished)
     return web.json_response({
         "ok": True,
         "queued": len(user_ids),
@@ -1194,6 +1260,7 @@ async def _get_broadcast_job(request: web.Request):
         "done": job.get("done", 0),
         "success": job.get("success", 0),
         "failed": job.get("failed", 0),
+        **({"error": job["error"]} if job.get("error") else {}),
     })
 
 
@@ -1304,6 +1371,12 @@ async def _post_staff(request: web.Request):
     if uid <= 0:
         return web.json_response({"error": "invalid user_id"}, status=400)
     db = Database()
+    existing = next((s for s in db.list_staff(tenant["id"]) if s["user_id"] == uid), None)
+    if existing:
+        if "username" not in body:
+            username = existing["username"]
+        if "full_name" not in body:
+            full_name = existing["full_name"]
     try:
         db.upsert_staff(tenant["id"], uid, role=role,
                         username=username, full_name=full_name)

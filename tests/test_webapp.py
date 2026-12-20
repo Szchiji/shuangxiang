@@ -1256,10 +1256,10 @@ def test_webapp_html_has_filter_and_staff_add_ui():
         'id="qr-submit"',
         'id="qr-cancel"',
         'id="sidebar"',
-        'id="sidebar-toggle"',
+        'id="sidebar-backdrop"',
         'id="sidebar-hide"',
         'id="sidebar-reopen"',
-        'sidebar-toggle-collapse',
+        'aria-controls="sidebar"',
     ):
         assert needle in html, f"missing markup: {needle}"
 
@@ -1278,16 +1278,17 @@ def test_webapp_html_has_filter_and_staff_add_ui():
         "function bindGlobalActions",
         "function initSidebar",
         "function revealPanel",
-        "bh_sidebar_mode",
+        "sidebar.hidden = !next",
+        "setOpen(false, false)",
     ):
         assert needle in js, f"missing JS: {needle}"
 
-    assert "sidebar.collapsed" in css or ".sidebar.collapsed" in css
-    assert "sidebar.hidden" in css or ".sidebar.hidden" in css
-    assert "drawer-open" in css
-    assert "sidebar-toggle-collapse" in css
-    # phone rail should stay compact
-    assert "--sidebar-w: 96px" in css or "--sidebar-w:96px" in css
+    # The drawer overlays content on both desktop and phone; never reserve a rail.
+    assert "position: fixed" in css.split(".sidebar {", 1)[1].split("}", 1)[0]
+    assert "[hidden]" in css and ".sidebar-backdrop" in css
+    assert "body.sidebar-open" in css
+    assert "sidebar-toggle-collapse" not in css
+    assert "--sidebar-w:" not in css
     # cache-bust query on assets
     assert "/static/app.js?v=" in html
     assert "/static/style.css?v=" in html

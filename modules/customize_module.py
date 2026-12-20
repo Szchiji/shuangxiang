@@ -17,9 +17,10 @@ import json
 import logging
 import re
 import time
+from urllib.parse import urlsplit
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import TelegramError
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -29,6 +30,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telegram.helpers import escape_markdown
 
 from core import ui
 from core.base_module import BaseModule
@@ -87,8 +89,13 @@ async def reply_with_optional_media(message, text, media_type, media_id,
     if media_id and media_type:
         method = getattr(message, f"reply_{media_type}", None)
         if method is not None:
-            await method(media_id, caption=text or None,
-                         reply_markup=reply_markup, parse_mode=parse_mode)
+            # 媒体标题最多 1024 字；长欢迎语改为媒体后接正文，避免整条发送失败。
+            separate_text = bool(text and len(text) > 1024)
+            await method(media_id, caption=None if separate_text else text or None,
+                         reply_markup=None if separate_text else reply_markup,
+                         parse_mode=parse_mode)
+            if separate_text:
+                await message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
             return
     await message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
 
@@ -132,15 +139,27 @@ def _split_button_line(line: str):
 
 
 def _valid_url(url: str) -> bool:
-    return url.startswith(("http://", "https://", "tg://"))
+    if not isinstance(url, str) or any(c.isspace() for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in ("http", "https", "tg") and bool(parts.hostname)
+    except ValueError:
+        return False
 
 
 def rows_to_keyboard(rows) -> list[list[InlineKeyboardButton]]:
     """把存储的按钮行（list[list[dict]]）转换为 InlineKeyboardButton 行。"""
     keyboard: list[list[InlineKeyboardButton]] = []
-    for row in rows or []:
+    if not isinstance(rows, list):
+        return keyboard
+    for row in rows:
+        if not isinstance(row, list):
+            continue
         buttons = [InlineKeyboardButton(b["text"], url=b["url"])
-                   for b in row if b.get("text") and b.get("url")]
+                   for b in row if isinstance(b, dict)
+                   and isinstance(b.get("text"), str) and b["text"].strip()
+                   and _valid_url(b.get("url"))]
         if buttons:
             keyboard.append(buttons)
     return keyboard
@@ -326,7 +345,8 @@ class CustomizeModule(BaseModule):
         await q.edit_message_text(
             "✏️ *启动语*\n\n启动语文本、封面媒体与启动按钮在此统一设置，"
             "它们会一起显示在用户的 /start 启动信息中。\n\n"
-            f"当前启动语：\n{cur}\n\n当前封面：{media_label}\n当前按钮：{btns}",
+            f"当前启动语：\n{escape_markdown(cur)}\n\n当前封面：{media_label}"
+            f"\n当前按钮：{escape_markdown(btns)}",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(kb))
 
@@ -337,7 +357,7 @@ class CustomizeModule(BaseModule):
         await q.edit_message_text(
             "✏️ *自定义启动语*\n\n请发送新的欢迎语文本。\n\n"
             "💡 也可直接发送一张*图片 / 视频*作为封面（图说即为欢迎语）。\n\n"
-            f"当前：\n{cur}\n\n发送 /cancel 取消。",
+            f"当前：\n{escape_markdown(cur)}\n\n发送 /cancel 取消。",
             parse_mode="Markdown")
 
     def _welcome_media(self):
@@ -383,7 +403,7 @@ class CustomizeModule(BaseModule):
                       else "")
             has_btn = " 🔘" if (r["buttons"] or "") else ""
             has_media = " 🖼" if self._ar_media(r)[1] else ""
-            lines.append(f"{i}. 「{r['keyword']}」{mt_tag}{tag}{has_btn}{has_media}")
+            lines.append(f"{i}. 「{escape_markdown(r['keyword'])}」{mt_tag}{tag}{has_btn}{has_media}")
             kb.append([
                 InlineKeyboardButton(
                     f"✏️ 编辑 {i}", callback_data=f"cz:ar:edit:{r['id']}"),
@@ -423,9 +443,10 @@ class CustomizeModule(BaseModule):
             "flow": "ar", "step": "keyword",
             "buf": {"edit_id": rid, "stop": row["stop"]}}
         await q.answer()
+        keyword = escape_markdown(row["keyword"])
         await q.edit_message_text(
-            f"✏️ *编辑自动回复*「{row['keyword']}」（第 1/4 步）\n\n"
-            f"当前关键词：「{row['keyword']}」\n\n请发送*新的关键词*。\n\n发送 /cancel 取消。",
+            f"✏️ *编辑自动回复*「{keyword}」（第 1/4 步）\n\n"
+            f"当前关键词：「{keyword}」\n\n请发送*新的关键词*。\n\n发送 /cancel 取消。",
             parse_mode="Markdown")
 
     async def _pick_ar_match(self, q, ctx, match_type: str) -> None:
@@ -567,12 +588,23 @@ class CustomizeModule(BaseModule):
     async def _broadcast(self, ctx, from_chat_id: int, message_id: int):
         sent = failed = 0
         for uid in self.db.get_tenant_user_ids(self.tenant_id, only_active=True):
-            try:
-                await ctx.bot.copy_message(
-                    chat_id=uid, from_chat_id=from_chat_id, message_id=message_id)
-                sent += 1
-            except TelegramError:
-                failed += 1
+            for attempt in range(2):
+                try:
+                    await ctx.bot.copy_message(
+                        chat_id=uid, from_chat_id=from_chat_id, message_id=message_id)
+                    sent += 1
+                    break
+                except RetryAfter as exc:
+                    # 明确未发送的限流响应才重试一次，普通错误不重试以免重复投递。
+                    delay = exc.retry_after
+                    if hasattr(delay, "total_seconds"):
+                        delay = delay.total_seconds()
+                    await asyncio.sleep(delay)
+                    if attempt == 1:
+                        failed += 1
+                except TelegramError:
+                    failed += 1
+                    break
             await asyncio.sleep(0.05)  # 轻微限速，降低触发 Telegram 限制的概率
         return sent, failed
 
@@ -681,8 +713,11 @@ class CustomizeModule(BaseModule):
             buttons_json = ""
             if text not in ("跳过", "skip", "无", "-"):
                 rows = parse_buttons(msg.text or "")
-                if rows:
-                    buttons_json = json.dumps(rows, ensure_ascii=False)
+                if not rows:
+                    await msg.reply_text(
+                        "⚠️ 未识别到有效按钮，请按「文字 - 链接」重新发送；不需要按钮请发送「跳过」。")
+                    return
+                buttons_json = json.dumps(rows, ensure_ascii=False)
             edit_id = buf.get("edit_id")
             args = (
                 self.tenant_id, buf["keyword"], buf["reply"],
@@ -755,7 +790,7 @@ class CustomizeModule(BaseModule):
                 d_title, d_url = await self._resolve_chat_info(ctx, chat)
                 title = title or d_title or chat
                 url = url or d_url
-            if not url:
+            if not _valid_url(url):
                 continue
             channels.append({"title": title, "chat": chat, "url": url})
             added += 1

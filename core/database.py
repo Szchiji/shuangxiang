@@ -38,39 +38,50 @@ class Database:
     def __new__(cls, db_path: str = "bot.db"):
         with cls._lock:
             if cls._instance is None:
-                cls._instance = super().__new__(cls)
-                cls._instance._db_path = db_path
-                cls._instance._init_pragmas()
-                cls._instance._init_db()
-                cls._instance._migrate()
-                cls._instance._init_indexes()
-                cls._instance._seed_default_filters_for_all_tenants()
+                db = super().__new__(cls)
+                db._db_path = db_path
+                db._local = threading.local()
+                try:
+                    db._init_pragmas()
+                    db._init_db()
+                    db._migrate()
+                    db._init_indexes()
+                    db._seed_default_filters_for_all_tenants()
+                except BaseException:
+                    db.close()
+                    raise
+                cls._instance = db
         return cls._instance
 
     @contextmanager
     def _conn(self):
-        """打开短生命周期连接：提交/回滚后关闭，避免连接泄漏导致写入失败。
+        """热路径每线程只保留一个空闲连接。不缓存权限、用户或配置数据。
 
-        用法：``with self._conn() as c: ...``
-        旧代码曾直接 ``return sqlite3.connect(...)`` 并依赖连接自身的 context
-        manager 提交事务，但从不 ``close()``，在 Web 后台 + 多租户高并发下
-        会逐渐耗尽文件句柄/锁，表现为「后台添加过滤词失败」等偶发写入错误。
+        租出时立即移出空闲槽，嵌套使用不能提交外层事务。禁止在事务内 await。
         """
-        # timeout 配合 busy_timeout，缓解多租户高并发下的 "database is locked"
-        conn = sqlite3.connect(self._db_path, timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA foreign_keys=ON")
+        conn = getattr(self._local, 'idle', None)
+        self._local.idle = None
         try:
-            yield conn
-            conn.commit()
-        except Exception:
-            try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
+            if conn is None:
+                conn = sqlite3.connect(self._db_path, timeout=30.0)
+                conn.row_factory = sqlite3.Row
+                conn.execute('PRAGMA foreign_keys=ON')
+            with conn:  # 正常提交，异常/取消时回滚
+                yield conn
+        except BaseException:
+            if conn is not None:
+                conn.close()
             raise
-        finally:
+        if self._local.idle is None:
+            self._local.idle = conn
+        else:
+            conn.close()
+
+    def close(self):
+        """释放当前线程的空闲连接；下次访问时会重建。"""
+        conn = getattr(self._local, 'idle', None)
+        if conn is not None:
+            self._local.idle = None
             conn.close()
 
     def _init_pragmas(self) -> None:
@@ -135,6 +146,13 @@ class Database:
                     thread_id INTEGER NOT NULL,
                     user_id   INTEGER NOT NULL,
                     PRIMARY KEY (tenant_id, thread_id)
+                );
+                CREATE TABLE IF NOT EXISTS archived_topics (
+                    tenant_id INTEGER NOT NULL,
+                    group_id  INTEGER NOT NULL,
+                    thread_id INTEGER NOT NULL,
+                    user_id   INTEGER NOT NULL,
+                    PRIMARY KEY (tenant_id, group_id, thread_id)
                 );
                 CREATE TABLE IF NOT EXISTS auto_replies (
                     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -369,6 +387,9 @@ class Database:
 
             conn.execute("PRAGMA foreign_keys=OFF")
             conn.execute("BEGIN")
+            # 重建不能回退已删除行消耗的 ID，避免新租户复用旧租户标识。
+            sequence = conn.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name='tenants'").fetchone()
             conn.execute("""
                 CREATE TABLE tenants__new (
                     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -404,6 +425,10 @@ class Database:
                     SELECT {select_cols} FROM tenants""")
             conn.execute("DROP TABLE tenants")
             conn.execute("ALTER TABLE tenants__new RENAME TO tenants")
+            if sequence is not None:
+                conn.execute(
+                    "UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='tenants'",
+                    (sequence["seq"],))
             conn.execute("COMMIT")
             logger.info("数据库迁移：重建 tenants 表以移除遗留列 admin_id")
         except sqlite3.Error:
@@ -435,18 +460,22 @@ class Database:
             # 检查标记、插入词库和写标记必须同属一个写事务，失败可整体回滚；
             # 提前获取写锁也避免并发预置都读到未完成标记而重复插入。
             c.execute("BEGIN IMMEDIATE")
-            row = c.execute(
-                "SELECT value FROM tenant_kv WHERE tenant_id=? AND key=?",
-                (tenant_id, _SK_DEFAULT_FILTERS_SEEDED)).fetchone()
-            if row and row["value"] in ("1", "true", "True", "on", "yes"):
-                return
-            c.executemany(
-                "INSERT INTO filters(tenant_id, keyword, match_type) VALUES(?,?,?)",
-                [(tenant_id, kw, "contains") for kw in DEFAULT_FILTER_KEYWORDS])
-            c.execute(
-                """INSERT INTO tenant_kv(tenant_id,key,value) VALUES(?,?,'1')
-                   ON CONFLICT(tenant_id,key) DO UPDATE SET value=excluded.value""",
-                (tenant_id, _SK_DEFAULT_FILTERS_SEEDED))
+            self._seed_default_filters_in_transaction(c, tenant_id)
+
+    def _seed_default_filters_in_transaction(self, c, tenant_id) -> None:
+        """复用调用方的写事务，使新租户及其默认词库也能一起回滚。"""
+        row = c.execute(
+            "SELECT value FROM tenant_kv WHERE tenant_id=? AND key=?",
+            (tenant_id, _SK_DEFAULT_FILTERS_SEEDED)).fetchone()
+        if row and row["value"] in ("1", "true", "True", "on", "yes"):
+            return
+        c.executemany(
+            "INSERT INTO filters(tenant_id, keyword, match_type) VALUES(?,?,?)",
+            [(tenant_id, kw, "contains") for kw in DEFAULT_FILTER_KEYWORDS])
+        c.execute(
+            """INSERT INTO tenant_kv(tenant_id,key,value) VALUES(?,?,'1')
+               ON CONFLICT(tenant_id,key) DO UPDATE SET value=excluded.value""",
+            (tenant_id, _SK_DEFAULT_FILTERS_SEEDED))
 
     # ── 通用租户键值设置（用于过滤器开关等）─────────────────
 
@@ -512,11 +541,11 @@ class Database:
                    bot_username="", bot_name="") -> int:
         with self._conn() as c:
             tid = c.execute(
-                """INSERT INTO tenants(token,bot_id,bot_username,bot_name,owner_user_id)
-                   VALUES(?,?,?,?,?)""",
+                """INSERT INTO tenants(token,bot_id,bot_username,bot_name,owner_user_id,created_at)
+                   VALUES(?,?,?,?,?,datetime('now'))""",
                 (token, bot_id, bot_username, bot_name, owner_user_id)).lastrowid
-        # 新租户立即预置默认过滤词，无需等待下次进程重启。
-        self._seed_default_filters(tid)
+            # 新租户和预置词库同事务提交，预置失败后可安全重试创建。
+            self._seed_default_filters_in_transaction(c, tid)
         return tid
 
     def get_tenant(self, tid):
@@ -547,7 +576,7 @@ class Database:
     def delete_tenant(self, tid):
         with self._conn() as c:
             for tbl in ("tenants", "tenant_settings", "tenant_users", "message_map",
-                        "topic_map", "auto_replies", "filters", "tenant_kv",
+                        "topic_map", "archived_topics", "auto_replies", "filters", "tenant_kv",
                         "banned_bots", "intercept_logs", "scheduled_messages",
                         "quick_replies", "tenant_staff", "audit_logs", "guard_users", "guard_daily"):
                 col = "id" if tbl == "tenants" else "tenant_id"
@@ -772,6 +801,23 @@ class Database:
 
     def set_manage_group(self, tenant_id, group_id):
         with self._conn() as c:
+            # thread_id 只在单个群内唯一。原表仅保存当前群，换群和换表必须原子完成。
+            c.execute("BEGIN IMMEDIATE")
+            old = c.execute("SELECT manage_group FROM tenant_settings WHERE tenant_id=?",
+                            (tenant_id,)).fetchone()
+            previous = old[0] if old else None
+            if previous != group_id:
+                # 已解绑的旧库无法推断群号，归到 0 保存，不投递到新群。
+                c.execute("""INSERT OR REPLACE INTO archived_topics
+                             SELECT tenant_id, ?, thread_id, user_id FROM topic_map
+                             WHERE tenant_id=?""", (previous or 0, tenant_id))
+                c.execute("DELETE FROM topic_map WHERE tenant_id=?", (tenant_id,))
+                if group_id is not None:
+                    c.execute("""INSERT INTO topic_map(tenant_id,thread_id,user_id)
+                                 SELECT tenant_id,thread_id,user_id FROM archived_topics
+                                 WHERE tenant_id=? AND group_id=?""", (tenant_id, group_id))
+                    c.execute("DELETE FROM archived_topics WHERE tenant_id=? AND group_id=?",
+                              (tenant_id, group_id))
             c.execute(
                 """INSERT INTO tenant_settings(tenant_id,manage_group) VALUES(?,?)
                    ON CONFLICT(tenant_id) DO UPDATE SET manage_group=excluded.manage_group""",
@@ -1186,8 +1232,9 @@ class Database:
         with self._conn() as c:
             return c.execute(
                 """INSERT INTO auto_replies
-                       (tenant_id,keyword,reply,match_type,stop,buttons,media_type,media_id)
-                   VALUES(?,?,?,?,?,?,?,?)""",
+                       (tenant_id,keyword,reply,match_type,stop,buttons,media_type,media_id,
+                        created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,datetime('now'),datetime('now'))""",
                 (tenant_id, keyword, reply, match_type, stop, buttons,
                  media_type, media_id)).lastrowid
 
@@ -1271,11 +1318,17 @@ class Database:
         if not ids:
             return 0
         with self._conn() as c:
-            placeholders = ",".join("?" * len(ids))
-            cur = c.execute(
-                f"DELETE FROM scheduled_messages WHERE tenant_id=? AND id IN ({placeholders})",
-                (tenant_id, *ids))
-            return cur.rowcount
+            # 为 tenant_id 留一个参数；所有分批删除仍属同一事务。
+            chunk_size = min(900, c.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - 1)
+            deleted = 0
+            for start in range(0, len(ids), chunk_size):
+                chunk = ids[start:start + chunk_size]
+                placeholders = ",".join("?" * len(chunk))
+                cur = c.execute(
+                    f"DELETE FROM scheduled_messages WHERE tenant_id=? AND id IN ({placeholders})",
+                    (tenant_id, *chunk))
+                deleted += cur.rowcount
+            return deleted
 
     def set_scheduled_message_enabled(self, tenant_id, sid, enabled: bool):
         with self._conn() as c:
@@ -1292,6 +1345,14 @@ class Database:
                          AND (next_run_at IS NULL OR next_run_at <= datetime('now'))
                    ORDER BY id""",
                 (tenant_id,)).fetchall()
+
+    def defer_scheduled_message(self, tenant_id, sid, next_run_at):
+        """失败只延期，不覆盖成功记录或发送期间管理员设置的未来计划。"""
+        with self._conn() as c:
+            c.execute("""UPDATE scheduled_messages SET next_run_at=?
+                         WHERE tenant_id=? AND id=? AND enabled=1
+                         AND (next_run_at IS NULL OR next_run_at <= datetime('now'))""",
+                      (next_run_at, tenant_id, sid))
 
     def mark_scheduled_message_sent(self, tenant_id, sid, *, message_id,
                                     next_run_at, disable_if_once=False):

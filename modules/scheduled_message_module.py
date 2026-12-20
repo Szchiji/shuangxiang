@@ -16,7 +16,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from telegram import InlineKeyboardMarkup
-from telegram.error import TelegramError
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import Application
 
 from core.base_module import BaseModule
@@ -72,13 +72,24 @@ class ScheduledMessageModule(BaseModule):
         due = self.db.get_due_scheduled_messages(self.tenant_id)
         for row in due:
             try:
-                await self._send_one(app, row)
+                # 前一条发送期间可能已停用、删除或编辑后续任务，不能沿用整批快照。
+                current = self.db.get_scheduled_message(self.tenant_id, row["id"])
+                if current is None or not current["enabled"]:
+                    continue
+                if (current["next_run_at"]
+                        and current["next_run_at"] > datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")):
+                    continue
+                await self._send_one(app, current)
             except Exception:
                 # 单条任务异常不能阻塞同一租户后续到期任务；保留任务供下次重试。
                 logger.exception(
                     "[租户#%s] 执行定时消息(#%s)异常", self.tenant_id, row["id"])
 
     async def _send_one(self, app: Application, row) -> None:
+        # 在任何发送/删除副作用前验证间隔；否则计算失败会令已发送任务一直到期。
+        with_repeat = bool(row["repeat"])
+        if with_repeat:
+            self._compute_next_run(row)
         chat_id = row["target_chat_id"]
         if row["delete_previous"] and row["last_message_id"]:
             try:
@@ -91,23 +102,25 @@ class ScheduledMessageModule(BaseModule):
 
         markup = build_markup(row["buttons"])
         sent = None
+        retry_at = None
         try:
             sent = await self._dispatch(app, chat_id, row, markup)
         except TelegramError as e:
             logger.warning(
                 "[租户#%s] 发送定时消息(#%s)失败: %s", self.tenant_id, row["id"], e)
+            if isinstance(e, RetryAfter):
+                delay = e.retry_after
+                if not isinstance(delay, timedelta):
+                    delay = timedelta(seconds=delay)
+                # SQLite 只保留整秒，向上取整避免提前重试。
+                until = datetime.now(timezone.utc) + delay + timedelta(seconds=1)
+                retry_at = until.strftime("%Y-%m-%d %H:%M:%S")
 
-        with_repeat = bool(row["repeat"])
         if sent is None:
-            # 发送失败：不更新 last_message_id，且不将一次性任务标记为已完成，
-            # 以便下次轮询重试；仅在需要重复发送时按间隔顺延下一次时间。
             if with_repeat:
-                self.db.mark_scheduled_message_sent(
-                    self.tenant_id, row["id"],
-                    message_id=row["last_message_id"],
-                    next_run_at=self._compute_next_run(row),
-                    disable_if_once=False,
-                )
+                retry_at = max(retry_at or "", self._compute_next_run(row))
+            if retry_at:
+                self.db.defer_scheduled_message(self.tenant_id, row["id"], retry_at)
             return
 
         self.db.mark_scheduled_message_sent(

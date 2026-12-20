@@ -21,6 +21,11 @@ class Element {
       add: (...names) => names.forEach(n => classes.add(n)),
       remove: (...names) => names.forEach(n => classes.delete(n)),
       contains: n => classes.has(n),
+      toggle: (name, force) => {
+        const add = force === undefined ? !classes.has(name) : force;
+        if (add) classes.add(name); else classes.delete(name);
+        return add;
+      },
     };
     this.style = { removeProperty(name) { delete this[name]; } };
   }
@@ -29,6 +34,8 @@ class Element {
   append(...children) { this.children.push(...children); }
   appendChild(child) { this.append(child); }
   addEventListener(type, handler) { (this.listeners[type] ||= []).push(handler); }
+  setAttribute(name, value) { (this.attributes ||= {})[name] = String(value); }
+  removeAttribute(name) { delete (this.attributes ||= {})[name]; }
   focus() { this.focused = true; }
   querySelector() { return null; }
   async emit(type) {
@@ -421,4 +428,137 @@ test('guard rejects malformed save replies without losing a valid editable draft
   assert.equal(a.run('_guardData.config.action'), 'block');
   assert.equal(a.run('_guardDirty'), true);
   assert.equal(a.el('guard-save').disabled, false);
+});
+
+function navigationApp(legacy = '') {
+  const a = app();
+  const html = fs.readFileSync(path.join(__dirname, '../webapp/index.html'), 'utf8');
+  const tabs = [...html.matchAll(/class="nav-item[^"]*" data-tab="([^"]+)" title="([^"]+)"/g)]
+    .map(match => ({ tab: match[1], title: match[2] }));
+  a.run(`
+    localStorage = { getItem: () => ${JSON.stringify(legacy)}, setItem() {} };
+    document.documentElement = new Element();
+    document.body = new Element();
+    var navItems = ${JSON.stringify(tabs)}.map(({ tab, title }) => {
+      const item = new Element('button'); item.dataset = { tab }; item.title = title;
+      if (tab === 'settings') item.classList.add('active');
+      return item;
+    });
+    var panels = navItems.map(item => document.getElementById('tab-' + item.dataset.tab));
+    panels[0].classList.add('active');
+    document.querySelectorAll = selector => selector === '.nav-item' ? navItems : selector === '.tab' ? panels : [];
+    document.querySelector = selector => selector === '.nav-item.active' ? navItems.find(item => item.classList.contains('active')) : null;
+    document.events = {};
+    document.addEventListener = (name, callback) => { (document.events[name] ||= []).push(callback); };
+    window.matchMedia = () => ({ matches: false });
+    window.addEventListener = () => {};
+    window.scrollTo = () => {};
+    document.getElementById('sidebar').querySelectorAll = () => navItems;
+    var loads = {};
+    var failedLoads = new Set();
+    for (const name of ['loadStats', 'loadBanned', 'loadAutoReplies', 'loadFilters', 'loadForceSub', 'loadGuard', 'loadInterceptLogs', 'loadScheduledMessages', 'loadBroadcastEstimate', 'loadOpsUsers', 'loadQuickReplies', 'loadStaff', 'loadAuditLogs']) {
+      globalThis[name] = () => { loads[name] = (loads[name] || 0) + 1; return !failedLoads.has(name); };
+    }
+    initSidebar();
+    initTabs();
+  `);
+  return { ...a, tabs, nav: tab => a.run(`navItems.find(item => item.dataset.tab === ${JSON.stringify(tab)}).click()`) };
+}
+
+test('drawer starts closed regardless of legacy desktop preference', () => {
+  for (const legacy of ['', 'collapsed', 'hidden']) {
+    const a = navigationApp(legacy);
+    assert.equal(a.el('sidebar').hidden, true, legacy);
+    assert.equal(a.el('sidebar').inert, true);
+    assert.equal(a.el('sidebar-reopen').hidden, false);
+    assert.equal(a.el('sidebar-reopen').attributes['aria-expanded'], 'false');
+  }
+});
+
+test('drawer repeatedly closes through button, backdrop, Escape and all 13 menu choices', async () => {
+  const a = navigationApp();
+  assert.equal(a.tabs.length, 13);
+  assert.equal(new Set(a.tabs.map(item => item.tab)).size, 13);
+  for (const closer of ['sidebar-hide', 'sidebar-backdrop', 'Escape']) {
+    for (let round = 0; round < 3; round++) {
+      await a.el('sidebar-reopen').click();
+      assert.equal(a.el('sidebar').hidden, false);
+      assert.equal(a.el('content').inert, true);
+      assert.equal(a.el('sidebar-hide').focused, true);
+      if (closer === 'Escape') a.run(`document.events.keydown[0]({ key: 'Escape', preventDefault() {} })`);
+      else await a.el(closer).click();
+      assert.equal(a.el('sidebar').hidden, true);
+      assert.equal(a.el('content').inert, false);
+      assert.equal(a.el('sidebar-reopen').focused, true);
+    }
+  }
+  for (const { tab, title } of a.tabs) {
+    await a.el('sidebar-reopen').click();
+    await a.nav(tab);
+    assert.equal(a.el('sidebar').hidden, true, tab);
+    assert.equal(a.el('tab-' + tab).classList.contains('active'), true);
+    assert.equal(a.run("navItems.filter(item => item.classList.contains('active')).length"), 1);
+    assert.equal(a.run("navItems.filter(item => item.attributes['aria-current'] === 'page').length"), 1);
+    assert.equal(a.el('current-page').textContent, title);
+  }
+});
+
+test('returning to editor pages keeps draft values and does not reload or reset subviews', async () => {
+  const a = navigationApp();
+  for (const tab of ['auto-reply', 'filters', 'force-sub', 'guard', 'scheduled', 'quick-replies', 'staff']) {
+    await a.nav(tab);
+    a.el('welcome-text').value = 'unsaved draft';
+    const before = a.run('JSON.stringify(loads)');
+    await a.nav('settings');
+    await a.nav(tab);
+    assert.equal(a.run('JSON.stringify(loads)'), before, tab);
+    assert.equal(a.el('welcome-text').value, 'unsaved draft');
+  }
+});
+
+test('failed auto-reply deletion reports an error without closing the editor or reloading', async () => {
+  const a = app();
+  a.run(`var refreshed = false; var reset = false;
+    loadAutoReplies = async () => { refreshed = true; };
+    resetArForm = () => { reset = true; };
+    _arEditId = 7;`);
+  a.replies.push({ error: '离线删除失败' });
+  await a.run('deleteAR(7)');
+  assert.equal(a.run('refreshed'), false);
+  assert.equal(a.run('reset'), false);
+  assert.match(a.el('ar-list-msg').textContent, /离线删除失败/);
+});
+
+test('failed scheduled delete, toggle and bulk deletion retain selection and show a visible error', async () => {
+  for (const operation of ['deleteSm(7)', 'toggleSm(7, false)', 'bulk']) {
+    const a = app();
+    a.run(`var refreshed = false; var reset = false;
+      loadScheduledMessages = async () => { refreshed = true; };
+      resetSmForm = () => { reset = true; };
+      _smEditId = 7; _smSelected.add(7);`);
+    a.replies.push({ error: '离线操作失败' });
+    if (operation === 'bulk') await a.el('sm-bulk-delete').click();
+    else await a.run(operation);
+    assert.equal(a.run('refreshed'), false, operation);
+    assert.equal(a.run('reset'), false, operation);
+    assert.equal(a.run('_smSelected.has(7)'), true, operation);
+    assert.match(a.el('sm-msg').textContent, /离线操作失败/);
+  }
+});
+
+test('ban from logs reports request failure on the current logs page', async () => {
+  const a = app();
+  a.el('tab-logs').classList.add('active');
+  a.replies.push({ error: '本地保存失败' });
+  await a.run('banUser(123)');
+  assert.match(a.el('logs-msg').textContent, /本地保存失败/);
+});
+
+test('a failed initial editor-page load can be retried by choosing that page again', async () => {
+  const a = navigationApp();
+  a.run(`failedLoads.add('loadQuickReplies');`);
+  await a.nav('quick-replies');
+  await a.nav('settings');
+  await a.nav('quick-replies');
+  assert.equal(a.run('loads.loadQuickReplies'), 2);
 });

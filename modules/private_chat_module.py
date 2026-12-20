@@ -603,6 +603,10 @@ class PrivateChatModule(BaseModule):
         back = InlineKeyboardMarkup(
             [[InlineKeyboardButton("⬅️ 返回面板", callback_data="pc:home")]])
 
+        if (action == "home" or action == "filters" or action.startswith("filters:")):
+            if ctx is not None and ctx.user_data is not None:
+                ctx.user_data.pop(_SK_FILTER_ADD, None)
+
         if action == "home":
             await q.answer()
             await q.edit_message_text(
@@ -887,17 +891,16 @@ class PrivateChatModule(BaseModule):
 
         async def _do_forward():
             if group is not None:
-                await self._forward_album_to_topic(ctx, group, user, messages)
-            else:
-                await self._forward_album_to_dm(ctx, user, messages)
+                return await self._forward_album_to_topic(ctx, group, user, messages)
+            return await self._forward_album_to_dm(ctx, user, messages)
 
         try:
-            await _do_forward()
+            copied = await _do_forward()
         except TelegramError as e:
             logger.warning("相册转发失败，2 秒后重试: %s", e)
             await asyncio.sleep(2)
             try:
-                await _do_forward()
+                copied = await _do_forward()
             except TelegramError as e2:
                 logger.warning("相册转发重试仍失败: %s", e2)
                 try:
@@ -907,6 +910,9 @@ class PrivateChatModule(BaseModule):
                 except TelegramError:
                     pass
                 return
+        if not copied or len(copied) != len(messages):
+            await self._notify_incomplete_album(messages[-1], copied, len(messages))
+            return
         await self._notify_sent(ctx, messages[-1])
 
     async def _forward_to_dm(self, ctx, user, msg) -> None:
@@ -919,7 +925,7 @@ class PrivateChatModule(BaseModule):
             chat_id=self.admin_id, from_chat_id=msg.chat_id, message_id=msg.message_id)
         self.db.save_message_map(self.tenant_id, copied.message_id, user.id, msg.message_id)
 
-    async def _forward_album_to_dm(self, ctx, user, messages) -> None:
+    async def _forward_album_to_dm(self, ctx, user, messages):
         first = messages[0]
         await self._maybe_dm_header(ctx, user, first.message_id)
         await self._maybe_forward_hint(
@@ -929,6 +935,7 @@ class PrivateChatModule(BaseModule):
             message_ids=[m.message_id for m in messages])
         for mid in copied:
             self.db.save_message_map(self.tenant_id, mid.message_id, user.id, first.message_id)
+        return copied
 
     async def _maybe_dm_header(self, ctx, user, user_msg_id) -> None:
         """DM 模式下，仅在发送者与上一条转发不同时发送「新消息 · 来自谁」头部。
@@ -956,15 +963,23 @@ class PrivateChatModule(BaseModule):
     async def _ensure_topic(self, ctx, group, user):
         """获取用户对应话题，没有则创建。加锁避免并发重复创建。"""
         async with self._topic_lock(user.id):
+            if group != self._manage_group():
+                raise TelegramError("管理群已切换，请重新发送")
             thread_id = self.db.get_user_topic(self.tenant_id, user.id)
             if thread_id is None:
+                suffix = f" · {user.id}"
+                name = f"{user.full_name[:128 - len(suffix)]}{suffix}"
                 topic = await ctx.bot.create_forum_topic(
-                    chat_id=group, name=f"{user.full_name} · {user.id}")
+                    chat_id=group, name=name)
+                if group != self._manage_group():
+                    raise TelegramError("管理群已切换，请重新发送")
                 thread_id = topic.message_thread_id
                 self.db.set_topic(self.tenant_id, thread_id, user.id)
                 await ctx.bot.send_message(
                     chat_id=group, message_thread_id=thread_id,
                     text=f"🆕 新会话\n\n{self._user_label(user)}", parse_mode="HTML")
+                if group != self._manage_group():
+                    raise TelegramError("管理群已切换，请重新发送")
             return thread_id
 
     @staticmethod
@@ -1064,13 +1079,13 @@ class PrivateChatModule(BaseModule):
                 chat_id=group, message_thread_id=thread_id,
                 from_chat_id=msg.chat_id, message_id=msg.message_id)
 
-    async def _forward_album_to_topic(self, ctx, group, user, messages) -> None:
+    async def _forward_album_to_topic(self, ctx, group, user, messages):
         thread_id = await self._ensure_topic(ctx, group, user)
         first = messages[0]
         await self._maybe_topic_reply_hint(ctx, group, thread_id, first)
         await self._maybe_forward_hint(ctx, group, first, thread_id=thread_id)
         try:
-            await ctx.bot.forward_messages(
+            copied = await ctx.bot.forward_messages(
                 chat_id=group, message_thread_id=thread_id,
                 from_chat_id=first.chat_id,
                 message_ids=[m.message_id for m in messages])
@@ -1078,10 +1093,11 @@ class PrivateChatModule(BaseModule):
             if str(e).lower() != "topic_closed":
                 raise
             await ctx.bot.reopen_forum_topic(chat_id=group, message_thread_id=thread_id)
-            await ctx.bot.forward_messages(
+            copied = await ctx.bot.forward_messages(
                 chat_id=group, message_thread_id=thread_id,
                 from_chat_id=first.chat_id,
                 message_ids=[m.message_id for m in messages])
+        return copied
 
     async def _admin_reply_dm(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         msg    = update.message
@@ -1202,7 +1218,20 @@ class PrivateChatModule(BaseModule):
                 return
         if copied:
             self._trust_human_reply(target, messages)
+        if not copied or len(copied) != len(messages):
+            await self._notify_incomplete_album(messages[-1], copied, len(messages))
+            return
         await self._ack(messages[-1])
+
+    @staticmethod
+    async def _notify_incomplete_album(msg, copied, total) -> None:
+        # Telegram 批量接口会跳过无法转发/复制的消息；不要假报整组成功或重发已送达部分。
+        delivered = len(copied) if copied else 0
+        try:
+            await msg.reply_text(
+                f"⚠️ 相册未全部发送（{delivered}/{total}）。请检查内容后补发未送达的媒体。")
+        except TelegramError as e:
+            logger.warning("发送相册不完整提示失败: %s", e)
 
     def _trust_human_reply(self, target, messages) -> None:
         """信任写入与投递重试隔离；普通群成员仍沿用原有中转行为。"""

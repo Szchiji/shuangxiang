@@ -59,7 +59,8 @@ _FLOOD_WINDOW_MIN, _FLOOD_WINDOW_MAX     = 1, 60
 _FLOOD_MAX_MSGS_MIN, _FLOOD_MAX_MSGS_MAX = 1, 50
 
 # 拉丁字母（英语等使用的基本/扩展拉丁字母）
-_LATIN_RE = re.compile(r"[A-Za-z\u00C0-\u024F]")
+# 拉丁补充区中的乘号 U+00D7、除号 U+00F7 不是字母。
+_LATIN_RE = re.compile(r"[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F]")
 
 
 def match_type_of(row) -> str:
@@ -87,9 +88,8 @@ class AutoReplyModule(BaseModule):
         self._flood: dict[int, list[float]] = {}
         # 上次清理过期条目的时间（单调时钟），用于定期触发 _cleanup_flood
         self._flood_last_cleanup: float = 0.0
-        # 相册（媒体组）去重缓存：user_id -> (media_group_id, 判定结果, 时间戳)，
-        # 避免同一相册的多条消息被逐条计入刷屏计数
-        self._flood_group_cache: dict[int, tuple[str, bool, float]] = {}
+        # 同一用户的多个相册可以交错到达，每册保留首片结果。
+        self._flood_group_cache: dict[int, dict[str, tuple[bool, float]]] = {}
 
         app.add_handler(CommandHandler("ar_add", self.ar_add))
         app.add_handler(CommandHandler("ar_list", self.ar_list))
@@ -221,18 +221,23 @@ class AutoReplyModule(BaseModule):
 
     # ── 防刷屏 / 字母表 开关 ────────────────────────────────
 
-    async def cmd_antiflood(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    async def _toggle_setting(self, update, ctx, key, default, label,
+                              current_label=None, note=""):
+        """统一管理员开关流程，命令仅提供设置键、默认值和原有文案。"""
         if not self._admin(update):
             return
-        arg = (ctx.args[0].lower() if ctx.args else "")
+        arg = ctx.args[0].lower() if ctx.args else ""
         if arg in ("on", "off"):
-            self.db.set_setting(self.tenant_id, SK_ANTIFLOOD, "1" if arg == "on" else "0")
-            await update.message.reply_text(
-                f"✅ 防刷屏过滤器已{'开启' if arg == 'on' else '关闭'}。")
-            return
-        cur = self.db.get_bool_setting(self.tenant_id, SK_ANTIFLOOD, True)
-        await update.message.reply_text(
-            f"防刷屏过滤器当前：{'开启' if cur else '关闭'}。\n用法：/antiflood on｜off")
+            self.db.set_setting(self.tenant_id, key, "1" if arg == "on" else "0")
+            text = f"✅ {label}已{'开启' if arg == 'on' else '关闭'}。"
+        else:
+            cur = self.db.get_bool_setting(self.tenant_id, key, default)
+            text = (f"{current_label or label}当前：{'开启' if cur else '关闭'}。\n"
+                    f"用法：/{key} on｜off{note}")
+        await update.message.reply_text(text)
+
+    async def cmd_antiflood(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._toggle_setting(update, ctx, SK_ANTIFLOOD, True, "防刷屏过滤器")
 
     async def cmd_flood_limit(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         """查看或设置防刷屏阈值：多少秒内最多允许多少条消息。"""
@@ -262,51 +267,18 @@ class AutoReplyModule(BaseModule):
         await update.message.reply_text(f"✅ 已设置防刷屏阈值：{w} 秒内最多 {n} 条消息。")
 
     async def cmd_alphabet_latin(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self._admin(update):
-            return
-        arg = (ctx.args[0].lower() if ctx.args else "")
-        if arg in ("on", "off"):
-            self.db.set_setting(self.tenant_id, SK_ALPHABET_LATIN,
-                                "1" if arg == "on" else "0")
-            await update.message.reply_text(
-                f"✅ 拉丁字母（英文）屏蔽已{'开启' if arg == 'on' else '关闭'}。")
-            return
-        cur = self.db.get_bool_setting(self.tenant_id, SK_ALPHABET_LATIN, False)
-        await update.message.reply_text(
-            f"拉丁字母屏蔽当前：{'开启' if cur else '关闭'}。\n用法：/alphabet_latin on｜off")
+        await self._toggle_setting(update, ctx, SK_ALPHABET_LATIN, False,
+                                   "拉丁字母（英文）屏蔽", current_label="拉丁字母屏蔽")
 
     async def cmd_filter_auto_ban(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         """命中过滤词是否自动封禁该用户（及其借助的群发器机器人）。默认关闭。"""
-        if not self._admin(update):
-            return
-        arg = (ctx.args[0].lower() if ctx.args else "")
-        if arg in ("on", "off"):
-            self.db.set_setting(self.tenant_id, SK_FILTER_AUTO_BAN,
-                                "1" if arg == "on" else "0")
-            await update.message.reply_text(
-                f"✅ 命中过滤词自动封禁已{'开启' if arg == 'on' else '关闭'}。")
-            return
-        cur = self.db.get_bool_setting(self.tenant_id, SK_FILTER_AUTO_BAN, False)
-        await update.message.reply_text(
-            f"命中过滤词自动封禁当前：{'开启' if cur else '关闭'}。\n"
-            f"用法：/filter_auto_ban on｜off")
+        await self._toggle_setting(update, ctx, SK_FILTER_AUTO_BAN, False, "命中过滤词自动封禁")
 
     async def cmd_block_via_bot(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         """是否拦截「经由第三方机器人（如群发器）转发」的全部消息。默认关闭。"""
-        if not self._admin(update):
-            return
-        arg = (ctx.args[0].lower() if ctx.args else "")
-        if arg in ("on", "off"):
-            self.db.set_setting(self.tenant_id, SK_BLOCK_VIA_BOT,
-                                "1" if arg == "on" else "0")
-            await update.message.reply_text(
-                f"✅ 第三方机器人转发消息拦截已{'开启' if arg == 'on' else '关闭'}。")
-            return
-        cur = self.db.get_bool_setting(self.tenant_id, SK_BLOCK_VIA_BOT, False)
-        await update.message.reply_text(
-            f"第三方机器人转发消息拦截当前：{'开启' if cur else '关闭'}。\n"
-            f"用法：/block_via_bot on｜off\n"
-            f"开启后，任何「通过其他机器人」转发来的消息将被直接拦截，不再送达管理员。")
+        await self._toggle_setting(update, ctx, SK_BLOCK_VIA_BOT, False,
+                                   "第三方机器人转发消息拦截",
+                                   note="\n开启后，任何「通过其他机器人」转发来的消息将被直接拦截，不再送达管理员。")
 
     # ── 防刷屏检测 ──────────────────────────────────────────
 
@@ -333,16 +305,19 @@ class AutoReplyModule(BaseModule):
         max_msgs, window = self._flood_limit()
         group_cache = self._flood_group_cache
         if media_group_id is not None:
-            cached = group_cache.get(user_id)
-            if (cached is not None and cached[0] == media_group_id
-                    and now - cached[2] < window):
-                return cached[1]
+            albums = group_cache.setdefault(user_id, {})
+            cached = albums.get(media_group_id)
+            if cached is not None and now - cached[1] < window:
+                return cached[0]
         bucket = [t for t in self._flood.get(user_id, []) if now - t < window]
         bucket.append(now)
-        self._flood[user_id] = bucket
+        self._flood[user_id] = bucket[-_FLOOD_MAX_MSGS_MAX:]
         flooding = len(bucket) > max_msgs
         if media_group_id is not None:
-            group_cache[user_id] = (media_group_id, flooding, now)
+            albums.pop(media_group_id, None)
+            if len(albums) >= _FLOOD_MAX_MSGS_MAX:
+                del albums[next(iter(albums))]
+            albums[media_group_id] = (flooding, now)
         return flooding
 
     def _cleanup_flood(self, now: float) -> None:
@@ -352,10 +327,12 @@ class AutoReplyModule(BaseModule):
                  if not any(now - t < window for t in ts)]
         for uid in stale:
             del self._flood[uid]
-        stale_groups = [uid for uid, cached in self._flood_group_cache.items()
-                        if now - cached[2] >= window]
-        for uid in stale_groups:
-            del self._flood_group_cache[uid]
+        for uid, albums in list(self._flood_group_cache.items()):
+            for group, (_, timestamp) in list(albums.items()):
+                if now - timestamp >= window:
+                    del albums[group]
+            if not albums:
+                del self._flood_group_cache[uid]
 
     # ── 用户消息拦截 ────────────────────────────────────────
 
@@ -375,7 +352,8 @@ class AutoReplyModule(BaseModule):
                 self._flood_last_cleanup = now
             mgid = getattr(msg, "media_group_id", None)
             if self._is_flooding(update.effective_user.id, mgid, now):
-                self._log_intercept(update, "antiflood", text=text)
+                self._log_intercept(update, "antiflood", text=text,
+                                    via_bot=getattr(msg, "via_bot", None))
                 raise ApplicationHandlerStop
 
         # 0.5) 拦截「经由第三方机器人（如群发器）转发」的消息（默认关闭，可开启）。

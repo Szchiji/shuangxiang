@@ -10,7 +10,7 @@ import logging
 import os
 
 from telegram import Bot, BotCommandScopeChat
-from telegram.error import InvalidToken, TelegramError
+from telegram.error import InvalidToken
 from telegram.ext import Application
 
 from core.app_factory import build_application
@@ -25,6 +25,8 @@ class TenantManager:
         self.config = config
         self.db     = Database()
         self.bots: dict[int, Application] = {}
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._startup_generation = 0
 
     def _tenant_config(self, tenant) -> dict:
         cfg = dict(self.config)
@@ -43,8 +45,9 @@ class TenantManager:
         """校验 token，返回 bot 信息或抛出异常。"""
         bot = Bot(token)
         try:
-            me = await bot.get_me()
-            return me
+            # initialize 会校验并缓存 get_me，同时使 shutdown 真正释放请求资源。
+            await bot.initialize()
+            return bot.bot
         finally:
             try:
                 await bot.shutdown()
@@ -53,14 +56,20 @@ class TenantManager:
 
     async def start_tenant(self, tenant) -> bool:
         tid = tenant["id"]
+        async with self._locks.setdefault(tid, asyncio.Lock()):
+            return await self._start_tenant(tenant)
+
+    async def _start_tenant(self, tenant) -> bool:
+        tid = tenant["id"]
         if tid in self.bots:
             return True
-        cfg = self._tenant_config(tenant)
-        app = build_application(tenant["token"])
-        loader = ModuleLoader(cfg)
-        loader.load_all(app)
+        app = None
         started = False
         try:
+            cfg = self._tenant_config(tenant)
+            app = build_application(tenant["token"])
+            loader = ModuleLoader(cfg)
+            loader.load_all(app)
             await app.initialize()
             await app.start()
             await app.updater.start_polling(drop_pending_updates=True)
@@ -70,8 +79,11 @@ class TenantManager:
                 if run is not None:
                     workers = app.bot_data.setdefault("tenant_workers", [])
                     workers.append(app.create_task(run(app), name=f"{module.name}-{tid}"))
+            self.bots[tid] = app
+            self._supervise_polling(tid)
+            await self._clear_tenant_commands(app.bot, tenant["owner_user_id"])
             started = True
-        except TelegramError as e:
+        except Exception as e:
             logger.error("[租户#%s] 启动失败: %s", tid, e)
             try:
                 self.db.set_tenant_health(tid, last_error=str(e)[:500])
@@ -79,16 +91,15 @@ class TenantManager:
                 pass
             return False
         finally:
-            if not started:
+            if not started and app is not None:
+                if self.bots.get(tid) is app:
+                    self.bots.pop(tid)
                 await self._cleanup_application(app, tid)
-        self.bots[tid] = app
         try:
             self.db.set_tenant_health(tid, clear_error=True)
         except Exception:
             pass
         logger.info("[租户#%s] 机器人已启动 (@%s)", tid, tenant["bot_username"])
-        self._supervise_polling(tid)
-        await self._clear_tenant_commands(app.bot, tenant["owner_user_id"])
         return True
 
     def _supervise_polling(self, tid: int) -> None:
@@ -112,12 +123,16 @@ class TenantManager:
                 return
             if exc is None:
                 return
-            asyncio.create_task(self._on_polling_failure(tid, exc))
+            asyncio.create_task(self._on_polling_failure(tid, exc, expected_app=app))
 
         task.add_done_callback(_on_done)
 
-    async def _on_polling_failure(self, tid: int, exc: BaseException) -> None:
+    async def _on_polling_failure(
+        self, tid: int, exc: BaseException, expected_app: Application | None = None,
+    ) -> None:
         """轮询任务异常退出后的处理：Token 失效则停用租户，其它异常仅记录。"""
+        if expected_app is not None and self.bots.get(tid) is not expected_app:
+            return
         if isinstance(exc, InvalidToken):
             logger.warning(
                 "[租户#%s] Token 已失效（可能被 BotFather 撤销），已停用该机器人。", tid)
@@ -127,7 +142,10 @@ class TenantManager:
                     tid, last_error="InvalidToken: token revoked or invalid")
             except Exception as e:
                 logger.warning("[租户#%s] 停用失败: %s", tid, e)
-            await self.stop_tenant(tid)
+            if expected_app is None:
+                await self.stop_tenant(tid)
+            else:
+                await self.stop_tenant(tid, expected_app=expected_app)
         else:
             logger.error(
                 "[租户#%s] 轮询循环异常退出: %s", tid, exc, exc_info=exc)
@@ -148,6 +166,16 @@ class TenantManager:
 
     @staticmethod
     async def _cleanup_application(app: Application, tid: int) -> None:
+        # 调用方取消停止操作时，也必须等释放完成后才能放开租户锁并允许重启。
+        cleanup = asyncio.create_task(TenantManager._release_application(app, tid))
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
+
+    @staticmethod
+    async def _release_application(app: Application, tid: int) -> None:
         # Application.stop() 会等待所有任务，需先取消无限循环。
         workers = getattr(app, "bot_data", {}).pop("tenant_workers", [])
         for worker in workers:
@@ -169,14 +197,26 @@ class TenantManager:
             await app.shutdown()
         except Exception as e:
             logger.warning("[租户#%s] 关闭应用时出错: %s", tid, e)
+        # Application.initialize 中途失败时，Application.shutdown 可能直接返回，
+        # 但 Bot 已初始化的 HTTP 请求仍需关闭；Bot.shutdown 本身可重复调用。
+        shutdown_bot = getattr(getattr(app, "bot", None), "shutdown", None)
+        if shutdown_bot is not None:
+            try:
+                await shutdown_bot()
+            except Exception as e:
+                logger.warning("[租户#%s] 关闭 Bot 请求时出错: %s", tid, e)
 
-    async def stop_tenant(self, tid: int) -> None:
-        app = self.bots.pop(tid, None)
-        if not app:
-            return
-        await self._cleanup_application(app, tid)
+    async def stop_tenant(self, tid: int, *, expected_app: Application | None = None) -> None:
+        async with self._locks.setdefault(tid, asyncio.Lock()):
+            if expected_app is not None and self.bots.get(tid) is not expected_app:
+                return
+            app = self.bots.pop(tid, None)
+            if not app:
+                return
+            await self._cleanup_application(app, tid)
 
     async def load_all(self) -> None:
+        generation = self._startup_generation
         tenants = self.db.get_active_tenants()
         logger.info("正在启动 %d 个已有租户机器人...", len(tenants))
         # 受控并发批量启动：相比逐个 sleep(0.2) 串行启动，租户多时显著更快，
@@ -190,11 +230,15 @@ class TenantManager:
 
         async def _start(t):
             async with sem:
-                await self.start_tenant(t)
+                if generation == self._startup_generation:
+                    await self.start_tenant(t)
 
         await asyncio.gather(*(_start(t) for t in tenants), return_exceptions=True)
 
     async def stop_all(self) -> None:
+        self._startup_generation += 1
+        # 尚未发布到 bots 的启动也必须等待并关闭。
+        tids = set(self.bots) | set(self._locks)
         await asyncio.gather(
-            *(self.stop_tenant(tid) for tid in list(self.bots.keys())),
+            *(self.stop_tenant(tid) for tid in tids),
             return_exceptions=True)

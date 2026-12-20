@@ -11,30 +11,27 @@ permissions:
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
-
-      - name: Lint (ruff)
-        run: ruff check .
-
-      - name: Run tests
-        run: pytest -q
-
+          python-version: '3.11'
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-
-      - name: Check Web UI
+      - name: Install test dependencies
         run: |
-          node --check webapp/app.js
-          node --test tests/webapp_ui.test.cjs
+          python -m pip install -r requirements-dev.txt playwright==1.66.1
+          python -m playwright install --with-deps chromium
+      - name: Lint, tests, performance budgets and browser checks
+        env:
+          SX_EVIDENCE: ${{ runner.temp }}/sx-evidence
+        run: python tools/check_all.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-check-results
+          path: ${{ runner.temp }}/sx-evidence
+          if-no-files-found: ignore
+          retention-days: 7

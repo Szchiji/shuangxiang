@@ -156,7 +156,8 @@ def _canonical_url(value):
         if not host:
             return ""
         port = parsed.port
-        authority = host + (f":{port}" if port and port not in (80, 443) else "")
+        default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+        authority = host + (f":{port}" if port is not None and port != default_port else "")
         if parsed.scheme not in ("http", "https"):
             authority = parsed.scheme + "://" + authority
         query = sorted(

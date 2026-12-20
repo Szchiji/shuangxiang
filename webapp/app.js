@@ -144,194 +144,55 @@ function initTheme() {
 
 // ── Sidebar ───────────────────────────────────────────────────────────────────
 
-function isMobileLayout() {
-  return window.matchMedia && window.matchMedia('(max-width: 720px)').matches;
-}
-
 function initSidebar() {
   const sidebar = document.getElementById('sidebar');
   if (!sidebar) return;
-
-  const toggleBtn = document.getElementById('sidebar-toggle');
   const hideBtn = document.getElementById('sidebar-hide');
   const reopenBtn = document.getElementById('sidebar-reopen');
-  let backdrop = document.getElementById('sidebar-backdrop');
-  if (!backdrop) {
-    backdrop = document.createElement('button');
-    backdrop.type = 'button';
-    backdrop.id = 'sidebar-backdrop';
-    backdrop.className = 'sidebar-backdrop';
-    backdrop.setAttribute('aria-label', '关闭侧栏');
-    backdrop.hidden = true;
-    sidebar.insertAdjacentElement('afterend', backdrop);
+  const backdrop = document.getElementById('sidebar-backdrop');
+  const content = document.getElementById('content');
+  const toolbar = document.getElementById('app-toolbar');
+  let opened = false;
+
+  function setOpen(next, restoreFocus = true) {
+    opened = next;
+    sidebar.hidden = !next;
+    sidebar.inert = !next;
+    sidebar.setAttribute('aria-hidden', String(!next));
+    backdrop.hidden = !next;
+    content.inert = next;
+    toolbar.inert = next;
+    reopenBtn.hidden = false;
+    reopenBtn.setAttribute('aria-expanded', String(next));
+    document.body.classList.toggle('sidebar-open', next);
+    if (next) hideBtn.focus({ preventScroll: true });
+    else if (restoreFocus) reopenBtn.focus({ preventScroll: true });
   }
 
-  const KEY = 'bh_sidebar_mode'; // '', 'collapsed', 'hidden'
-  // Remember preferred desktop mode separately so mobile hide doesn't wipe collapse pref
-  const KEY_DESKTOP = 'bh_sidebar_mode_desktop';
-
-  function setReopenVisible(visible) {
-    if (!reopenBtn) return;
-    if (visible) {
-      reopenBtn.hidden = false;
-      reopenBtn.classList.remove('is-hidden');
-      reopenBtn.style.display = 'inline-flex';
-      reopenBtn.setAttribute('aria-hidden', 'false');
-    } else {
-      reopenBtn.hidden = true;
-      reopenBtn.classList.add('is-hidden');
-      reopenBtn.style.display = 'none';
-      reopenBtn.setAttribute('aria-hidden', 'true');
-    }
-  }
-
-  function setBackdrop(visible) {
-    if (!backdrop) return;
-    backdrop.hidden = !visible;
-    backdrop.classList.toggle('show', !!visible);
-    document.body.classList.toggle('sidebar-open', !!visible);
-  }
-
-  function updateChrome(effective, mobile) {
-    if (toggleBtn) {
-      // Mobile: collapse toggle is redundant with ✕ close — hide it entirely.
-      if (mobile) {
-        toggleBtn.hidden = true;
-        toggleBtn.style.display = 'none';
-        toggleBtn.setAttribute('aria-hidden', 'true');
-      } else {
-        toggleBtn.hidden = false;
-        toggleBtn.style.display = '';
-        toggleBtn.setAttribute('aria-hidden', 'false');
-        const collapsed = effective === 'collapsed';
-        toggleBtn.setAttribute('aria-label', collapsed ? '展开侧栏' : '折叠侧栏');
-        toggleBtn.title = collapsed ? '展开侧栏（显示文字）' : '折叠侧栏（仅图标）';
-      }
-    }
-    if (hideBtn) {
-      // Close control: always available while sidebar is visible (mobile + desktop).
-      const closed = effective === 'hidden';
-      hideBtn.hidden = closed;
-      hideBtn.style.display = closed ? 'none' : '';
-      hideBtn.setAttribute('aria-label', '关闭侧栏');
-      hideBtn.title = '关闭侧栏';
-    }
-    document.documentElement.setAttribute('data-sidebar', effective || 'expanded');
-  }
-
-  function applyMode(mode, { persist = true, asDrawer = false } = {}) {
-    const mobile = isMobileLayout();
-    // Compact icon-rail is awkward on very narrow screens — keep labels visible.
-    let effective = mode || '';
-    if (mobile && effective === 'collapsed') effective = '';
-
-    sidebar.classList.remove('collapsed', 'hidden', 'drawer-open');
-
-    if (effective === 'collapsed') {
-      sidebar.classList.add('collapsed');
-      setBackdrop(false);
-      setReopenVisible(false);
-    } else if (effective === 'hidden') {
-      sidebar.classList.add('hidden');
-      setBackdrop(false);
-      setReopenVisible(true);
-    } else {
-      // expanded
-      if (mobile && asDrawer) {
-        sidebar.classList.add('drawer-open');
-        setBackdrop(true);
-        setReopenVisible(false);
-      } else {
-        setBackdrop(false);
-        setReopenVisible(false);
-      }
-    }
-
-    updateChrome(effective, mobile);
-
-    if (persist) {
-      try {
-        if (!mobile) {
-          localStorage.setItem(KEY_DESKTOP, effective === 'collapsed' || effective === 'hidden' ? effective : '');
-        }
-        localStorage.setItem(
-          KEY,
-          effective === 'collapsed' || effective === 'hidden' ? effective : ''
-        );
-      } catch (_) {}
-    }
-  }
-
-  function currentMode() {
-    if (sidebar.classList.contains('hidden')) return 'hidden';
-    if (sidebar.classList.contains('collapsed')) return 'collapsed';
-    return '';
-  }
-
-  const saved = (() => {
-    try {
-      const v = localStorage.getItem(KEY) || '';
-      return (v === 'collapsed' || v === 'hidden') ? v : '';
-    } catch (_) { return ''; }
-  })();
-  applyMode(saved, { persist: false });
-
-  // Desktop only: ☰ toggles icon-rail collapse. Mobile uses ✕ / floating reopen.
-  toggleBtn?.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (isMobileLayout()) {
-      // Safety: if CSS hide fails, still act as close rather than a second close twin.
-      if (sidebar.classList.contains('hidden')) {
-        applyMode('', { asDrawer: true });
-      } else {
-        applyMode('hidden');
-      }
-      return;
-    }
-    if (sidebar.classList.contains('hidden')) {
-      applyMode('');
-      return;
-    }
-    applyMode(sidebar.classList.contains('collapsed') ? '' : 'collapsed');
-  });
-  hideBtn?.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    applyMode('hidden');
-  });
-  reopenBtn?.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    applyMode('', { asDrawer: isMobileLayout() });
-  });
-  backdrop?.addEventListener('click', (e) => {
-    e.preventDefault();
-    applyMode('hidden');
-  });
-
-  // Close mobile drawer after navigating
+  // Always start closed: deliberately ignore all legacy docked/collapsed preferences.
+  setOpen(false, false);
+  reopenBtn.addEventListener('click', () => setOpen(true));
+  hideBtn.addEventListener('click', () => setOpen(false));
+  backdrop.addEventListener('click', () => setOpen(false));
   sidebar.querySelectorAll('.nav-item').forEach(item => {
-    item.addEventListener('click', () => {
-      if (isMobileLayout() && sidebar.classList.contains('drawer-open')) {
-        applyMode('hidden');
-      }
-    });
+    item.addEventListener('click', () => setOpen(false));
   });
-
-  window.addEventListener('resize', () => {
-    const mobile = isMobileLayout();
-    let mode = currentMode();
-    if (!mobile) {
-      try {
-        const desk = localStorage.getItem(KEY_DESKTOP);
-        if (desk === 'collapsed' || desk === 'hidden' || desk === '') mode = desk || '';
-      } catch (_) {}
-    } else if (mode === 'collapsed') {
-      mode = '';
+  document.addEventListener('keydown', e => {
+    if (!opened) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setOpen(false);
+    } else if (e.key === 'Tab') {
+      const controls = [...sidebar.querySelectorAll('button:not(:disabled)')]
+        .filter(button => button.getClientRects().length);
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault(); last?.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault(); first?.focus();
+      }
     }
-    // Drop drawer overlay when rotating to desktop
-    applyMode(mode, { persist: false, asDrawer: false });
   });
 
   // Collapsible nav groups
@@ -360,24 +221,33 @@ function initSidebar() {
 // ── Tabs ──────────────────────────────────────────────────────────────────────
 
 function initTabs() {
+  const visited = new Set(['settings']);
+  const draftPages = new Set(['settings', 'auto-reply', 'filters', 'force-sub', 'guard', 'scheduled', 'quick-replies', 'staff']);
+  const loaders = {
+    stats: loadStats, banned: loadBanned, 'auto-reply': loadAutoReplies,
+    filters: loadFilters, 'force-sub': loadForceSub, guard: loadGuard,
+    logs: loadInterceptLogs, scheduled: loadScheduledMessages,
+    broadcast: loadBroadcastEstimate, users: loadOpsUsers, 'quick-replies': loadQuickReplies,
+    staff: async () => { const loaded = await loadStaff(); await loadAuditLogs(); return loaded; },
+  };
   document.querySelectorAll('.nav-item').forEach(btn => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
+    btn.setAttribute('aria-current', btn.classList.contains('active') ? 'page' : 'false');
+    btn.addEventListener('click', async () => {
+      const current = document.querySelector('.nav-item.active');
+      document.querySelectorAll('.nav-item').forEach(b => {
+        b.classList.remove('active');
+        b.setAttribute('aria-current', 'false');
+      });
       document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
       btn.classList.add('active');
+      btn.setAttribute('aria-current', 'page');
       document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
-      if (btn.dataset.tab === 'stats')         loadStats();
-      if (btn.dataset.tab === 'banned')        loadBanned();
-      if (btn.dataset.tab === 'auto-reply')    loadAutoReplies();
-      if (btn.dataset.tab === 'filters')       loadFilters();
-      if (btn.dataset.tab === 'force-sub')     loadForceSub();
-      if (btn.dataset.tab === 'guard')         loadGuard();
-      if (btn.dataset.tab === 'logs')          loadInterceptLogs();
-      if (btn.dataset.tab === 'scheduled')     loadScheduledMessages();
-      if (btn.dataset.tab === 'broadcast')     loadBroadcastEstimate();
-      if (btn.dataset.tab === 'users')         loadOpsUsers();
-      if (btn.dataset.tab === 'quick-replies') loadQuickReplies();
-      if (btn.dataset.tab === 'staff')         { loadStaff(); loadAuditLogs(); }
+      document.getElementById('current-page').textContent = btn.title;
+      if (current !== btn) window.scrollTo({ top: 0, behavior: 'instant' });
+      // Navigation must not reset open editors or overwrite unsaved form values.
+      if (visited.has(btn.dataset.tab) && draftPages.has(btn.dataset.tab)) return;
+      visited.add(btn.dataset.tab);
+      if (await loaders[btn.dataset.tab]?.() === false) visited.delete(btn.dataset.tab);
     });
   });
 }
@@ -864,7 +734,7 @@ async function loadGuard() {
   try {
     acceptGuardData(await api('GET', '/guard'));
     guardMessage('guard-msg', '已加载防护配置');
-  } catch (err) { guardMessage('guard-msg', '加载失败：' + err.message, true); }
+  } catch (err) { guardMessage('guard-msg', '加载失败：' + err.message, true); return false; }
   finally { _guardBusy = false; updateGuardAccess(); if (_guardData) renderGuardUsers(); }
 }
 
@@ -1085,7 +955,7 @@ async function loadAutoReplies() {
   showArListView();
   list.innerHTML = '<p class="empty-state">加载中…</p>';
   const data = await api('GET', '/auto_replies');
-  if (data.error) { list.innerHTML = `<p class="msg fail">加载失败：${esc(data.error)}</p>`; return; }
+  if (data.error) { list.innerHTML = `<p class="msg fail">加载失败：${esc(data.error)}</p>`; return false; }
   _autoRepliesCache = Array.isArray(data) ? data : [];
   renderAutoReplies();
 }
@@ -1097,7 +967,10 @@ function matchLabel(t) {
 
 async function deleteAR(id) {
   if (!window.confirm('确定要删除这条规则吗？')) return;
-  await api('DELETE', '/auto_replies/' + id);
+  const res = await api('DELETE', '/auto_replies/' + id);
+  const msgEl = document.getElementById('ar-list-msg');
+  msgEl.textContent = res.ok ? '' : '❌ ' + (res.error || '删除失败');
+  if (!res.ok) return;
   if (_arEditId === id) resetArForm();
   loadAutoReplies();
 }
@@ -1363,7 +1236,7 @@ async function loadFilters({ keepEditor = false } = {}) {
     if (list && !stillEditing) {
       list.innerHTML = `<p class="msg fail">加载失败：${esc(data.error)}</p>`;
     }
-    return;
+    return false;
   }
   _filtersCache = Array.isArray(data) ? data : [];
   if (stillEditing) return; // don't yank the open editor closed
@@ -1643,7 +1516,12 @@ async function saveFsubChannels(channels, msgId = 'fsub-msg') {
 
 async function loadForceSub() {
   const data = await api('GET', '/settings');
-  if (data.error) return;
+  if (data.error) {
+    const msg = document.getElementById('fsub-list-msg');
+    msg.className = 'msg fail';
+    msg.textContent = '加载失败：' + data.error;
+    return false;
+  }
   _fsubChannels = Array.isArray(data.force_sub_channels) ? data.force_sub_channels : [];
   document.getElementById('force-sub-on').checked = !!data.force_sub_on;
   document.getElementById('fsub-msg-text').value = data.force_sub_msg || '';
@@ -1860,14 +1738,15 @@ async function loadBanned() {
 
 async function banUser(uid) {
   if (!window.confirm('确定要封禁用户 ' + uid + ' 吗？')) return;
-  const msgEl = document.getElementById('ban-msg') || document.getElementById('banned-msg');
+  const fromLogs = document.getElementById('tab-logs').classList.contains('active');
+  const msgEl = document.getElementById(fromLogs ? 'logs-msg' : 'ban-msg');
   msgEl.className = 'msg';
   msgEl.textContent = '处理中…';
   const res = await api('POST', '/ban/' + uid);
   if (res.ok) {
     msgEl.className = 'msg ok';
     msgEl.textContent = '✅ 已封禁 ' + uid;
-    loadBanned();
+    if (!fromLogs) loadBanned();
   } else {
     msgEl.className = 'msg fail';
     msgEl.textContent = '❌ ' + (res.error || '封禁失败');
@@ -2115,7 +1994,7 @@ async function loadScheduledMessages() {
   const data = await api('GET', '/scheduled_messages');
   if (data.error) {
     tbody.innerHTML = `<tr><td colspan="8" class="msg fail">加载失败：${esc(data.error)}</td></tr>`;
-    return;
+    return false;
   }
   _smCache = Array.isArray(data) ? data : [];
   renderScheduledMessages();
@@ -2123,14 +2002,23 @@ async function loadScheduledMessages() {
 
 async function deleteSm(id) {
   if (!window.confirm('确定要删除这条定时消息吗？')) return;
-  await api('DELETE', '/scheduled_messages/' + id);
+  const res = await api('DELETE', '/scheduled_messages/' + id);
+  if (!scheduledActionSucceeded(res)) return;
   _smSelected.delete(id);
   if (_smEditId === id) resetSmForm();
   loadScheduledMessages();
 }
 
+function scheduledActionSucceeded(res) {
+  const msgEl = document.getElementById('sm-msg');
+  msgEl.className = res.ok ? 'msg' : 'msg fail';
+  msgEl.textContent = res.ok ? '' : '❌ ' + (res.error || '操作失败，请重试');
+  return !!res.ok;
+}
+
 async function toggleSm(id, enabled) {
-  await api('POST', `/scheduled_messages/${id}/toggle`, { enabled });
+  const res = await api('POST', `/scheduled_messages/${id}/toggle`, { enabled });
+  if (!scheduledActionSucceeded(res)) return;
   loadScheduledMessages();
 }
 
@@ -2144,7 +2032,8 @@ document.getElementById('sm-select-all')?.addEventListener('change', (e) => {
 document.getElementById('sm-bulk-delete')?.addEventListener('click', async () => {
   if (!_smSelected.size) return;
   if (!window.confirm(`确定要删除已选的 ${_smSelected.size} 条定时消息吗？`)) return;
-  await api('POST', '/scheduled_messages/bulk_delete', { ids: [..._smSelected] });
+  const res = await api('POST', '/scheduled_messages/bulk_delete', { ids: [..._smSelected] });
+  if (!scheduledActionSucceeded(res)) return;
   _smSelected.clear();
   loadScheduledMessages();
 });
@@ -2463,7 +2352,7 @@ async function loadQuickReplies({ keepEditor = false } = {}) {
     if (!stillEditing) {
       list.innerHTML = `<p class="msg fail">加载失败：${esc(data.error)}</p>`;
     }
-    return;
+    return false;
   }
   _quickRepliesCache = Array.isArray(data) ? data : [];
   if (stillEditing) return;
@@ -2635,7 +2524,7 @@ async function loadStaff({ keepEditor = false } = {}) {
   if (stillEditing) return; // keep the open add-member panel visible
   if (data.error) {
     list.innerHTML = `<p class="msg fail">加载失败：${esc(data.error)}</p>`;
-    return;
+    return false;
   }
   const items = data.items || [];
   if (!items.length) {

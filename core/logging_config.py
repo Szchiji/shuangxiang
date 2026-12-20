@@ -8,7 +8,7 @@ import os
 import re
 
 # 形如 123456789:AAH...（Telegram Bot Token）的脱敏匹配
-_TOKEN_RE = re.compile(r"\b(\d{6,})(:)([A-Za-z0-9_-]{10,})\b")
+_TOKEN_RE = re.compile(r"(?<!\d)(\d{6,})(:)([A-Za-z0-9_-]{10,})")
 
 
 def redact_token(text: str) -> str:
@@ -38,6 +38,13 @@ class _RedactTokenFilter(logging.Filter):
         return True
 
 
+class _RedactTokenFormatter(logging.Formatter):
+    """在异常回溯和堆栈拼接完成后，对完整输出脱敏。"""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_token(super().format(record))
+
+
 _CONFIGURED = False
 
 
@@ -48,7 +55,7 @@ def setup_logging() -> None:
         return
     level = os.getenv("LOG_LEVEL", "INFO").upper()
     handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter(
+    handler.setFormatter(_RedactTokenFormatter(
         "%(asctime)s %(levelname)-7s %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S"))
     handler.addFilter(_RedactTokenFilter())
@@ -56,10 +63,10 @@ def setup_logging() -> None:
     root = logging.getLogger()
     root.handlers.clear()
     root.addHandler(handler)
-    root.setLevel(getattr(logging, level, logging.INFO))
+    numeric_level = logging.getLevelName(level)
+    root.setLevel(numeric_level if isinstance(numeric_level, int) else logging.INFO)
 
     # 降低第三方库噪声
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("apscheduler").setLevel(logging.WARNING)
     _CONFIGURED = True
-
